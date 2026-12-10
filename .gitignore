@@ -1,0 +1,26 @@
+# Local build artifacts and credentials
+/build/
+/shion-agent
+scripts/.env
+scripts/.env.*
+config.yml
+config.yaml
+
+# Runtime data and logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Go test artifacts
+*.test
+coverage.out
+
+# Editor and OS files
+.DS_Store
+.idea/
+*.swp
+*.swo
+
+# Never vendor nested Git metadata
+**/.git

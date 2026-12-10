@@ -1,0 +1,3 @@
+[submodule "xray-core"]
+	path = xray-core
+	url = git@github.com:sokach7c/Xray-core.git

@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package shion.app.dispatcher;
+option go_package = "github.com/sokach7c/shion-agent/internal/xray/dispatch;dispatcher";
+
+message SessionConfig {
+  reserved 1;
+}
+
+message Config {
+  SessionConfig settings = 1;
+}

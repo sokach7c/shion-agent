@@ -1,0 +1,39 @@
+# Copy to config.yml and supply the credentials from the controller.
+# This example contains no usable token or key.
+master_url: "http://localhost:8080"
+token: ""
+master_public_key: ""
+
+# auto: WebSocket -> HTTP -> Pull, periodically retrying WebSocket.
+# websocket / http: only initiate that transport.
+# pull: no outbound connection; the controller polls the management API.
+connection_mode: "auto"
+listen_port: "23889"
+hide_port_on_ws: true
+log_level: "info"
+log_path: "/var/log/shion-agent/shion-agent.log"
+
+# Metrics are controlled by the four global switches on the controller.
+# No metrics run until an authenticated controller configuration is received.
+
+# Controller-dispatched shell execution: tool scripts and certificate post-deployment
+# commands. false rejects both (certificate files are still deployed). Default true.
+# Note: the controller remains fully trusted for configuration and file deployment.
+tools_enabled: true
+
+# All mutable state: xray/ (snapshot and usage ledger), geodata/, managed/ (certificate
+# receipts, WARP, fake sites), tools/ and instance-id. Older Agents' files under
+# /etc/shion-agent and xray/ are moved here once on startup. `shion-agent uninstall`
+# only removes the default location; delete a custom state_dir manually.
+state_dir: "/var/lib/shion-agent"
+
+# Directories certificate deployments may write into; a deployment targeting any other
+# path is rejected with path_not_allowed. Setting this replaces the default list:
+# certificate_paths:
+#   - /etc/shion-agent/certs
+#   - /etc/shion-agent/website-certificates
+#   - /etc/ssl
+#   - /etc/nginx
+#   - /etc/caddy
+#   - /etc/haproxy
+#   - /usr/local/etc
