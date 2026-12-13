@@ -101,7 +101,13 @@ func cryptoMiddleware(key ed25519.PublicKey, token string, next http.Handler, cl
 				return
 			}
 			used[string(master)] = time.Unix(stamp+121, 0)
-			previous, previousUntil = cached, now.Add(30*time.Second)
+			previous, previousUntil = nil, expires
+			if now.Before(expires) {
+				previous = cached
+				if grace := now.Add(30 * time.Second); grace.Before(expires) {
+					previousUntil = grace
+				}
+			}
 			cached, expires = session, now.Add(time.Hour)
 			mu.Unlock()
 			logging.Recovered("transport.inbound_crypto")
@@ -176,7 +182,7 @@ func (w *cryptoResponseWriter) WriteHeader(status int) {
 	}
 }
 func (w *cryptoResponseWriter) Write(data []byte) (int, error) {
-	if w.body.Len()+len(data) > MaxMessageSize {
+	if w.body.Len()+len(data)+securechan.EnvelopeOverhead > MaxMessageSize {
 		w.overflow = true
 		return 0, io.ErrShortBuffer
 	}

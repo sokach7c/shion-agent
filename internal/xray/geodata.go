@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -96,13 +97,17 @@ func (m *Manager) desiredGeodataKindsLocked() map[string]bool {
 		}
 	}
 	if a := m.state.Authorization; a != nil {
+		isGeoIP := func(rule string) bool { return strings.HasPrefix(rule, "geoip:") }
 		for _, entries := range a.Configurations {
 			for _, entry := range entries {
+				if slices.ContainsFunc(entry.IPFilter.Entries, isGeoIP) {
+					kinds["geoip"] = true
+					return kinds
+				}
 				for _, policy := range entry.Policies {
-					for _, rule := range policy.IPFilter.Entries {
-						if strings.HasPrefix(rule, "geoip:") {
-							kinds["geoip"] = true
-						}
+					if slices.ContainsFunc(policy.IPFilter.Entries, isGeoIP) {
+						kinds["geoip"] = true
+						return kinds
 					}
 				}
 			}

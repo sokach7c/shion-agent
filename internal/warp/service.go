@@ -197,7 +197,7 @@ func (s *Service) Uninstall(ctx context.Context) error {
 }
 
 // BuildOutbounds returns the warp-v4 and warp-v6 outbounds; they differ only in
-// tag and domainStrategy.
+// tag and targetStrategy.
 func (s *Service) BuildOutbounds() ([]map[string]any, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -219,15 +219,11 @@ func (s *Service) BuildOutbounds() ([]map[string]any, error) {
 		address = append(address, s.state.AddrV6+"/128")
 	}
 
-	// Each call builds fresh maps: a shallow copy would share settings, and setting
-	// the v4 domainStrategy would leak into v6.
-	//
-	// domainStrategy belongs in settings, the wireguard outbound field; at the
-	// outbound root Xray ignores it and traffic would mix IPv4 and IPv6.
-	build := func(tag, domainStrategy string) map[string]any {
+	build := func(tag, targetStrategy string) map[string]any {
 		return map[string]any{
-			"tag":      tag,
-			"protocol": "wireguard",
+			"tag":            tag,
+			"protocol":       "wireguard",
+			"targetStrategy": targetStrategy,
 			"settings": map[string]any{
 				"secretKey": s.state.PrivateKey,
 				"address":   address,
@@ -239,9 +235,8 @@ func (s *Service) BuildOutbounds() ([]map[string]any, error) {
 				},
 				"reserved": reservedInts,
 				// 1420 is the WireGuard default and the value WARP recommends.
-				"mtu":            1420,
-				"noKernelTun":    true,
-				"domainStrategy": domainStrategy,
+				"mtu":         1420,
+				"noKernelTun": true,
 			},
 		}
 	}

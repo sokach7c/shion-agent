@@ -453,7 +453,7 @@ func (m *Manager) HandleResult(data json.RawMessage) {
 		logging.Failure("probe.ack_invalid", "error_code", "unknown_ack_result")
 		return
 	}
-	validResult := p.Action == "epoch" && (r.Result == "registered" || r.Result == "epoch_conflict") || p.Action == "applied" && r.Result == "accepted" || p.Action == "report" && r.Result != "registered"
+	validResult := p.Action == "epoch" && (r.Result == "registered" || r.Result == "epoch_conflict") || p.Action == "applied" && (r.Result == "accepted" || r.Result == "config_stale") || p.Action == "report" && r.Result != "registered"
 	if !validResult {
 		logging.Failure("probe.ack_invalid", "error_code", "ack_action_mismatch")
 		return
@@ -472,7 +472,10 @@ func (m *Manager) HandleResult(data json.RawMessage) {
 			delete(m.messages, r.ID)
 			m.config.Revision = ""
 		}
-	} else if p.Action == "applied" && r.Result == "accepted" {
+	} else if p.Action == "applied" {
+		if r.Result == "config_stale" {
+			m.config.Revision, m.registered, m.lastError = "", false, r.Result
+		}
 		logging.Recovered("probe.ack_wait." + p.Action)
 		delete(m.messages, r.ID)
 	} else if p.Action == "report" {

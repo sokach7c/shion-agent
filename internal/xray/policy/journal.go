@@ -1,9 +1,12 @@
 package policy
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -26,6 +29,7 @@ func (m *PolicyManager) runWriter() {
 	defer func() {
 		if m.store != nil {
 			if err := m.store.close(); err != nil {
+				m.stopErr = errors.Join(m.stopErr, err)
 				slog.Error("Usage database close failed", "event", "billing.storage", "stage", "close", "cause", logging.Cause(err))
 			}
 		}
@@ -40,8 +44,10 @@ func (m *PolicyManager) runWriter() {
 			closing = true
 		case <-ticker.C:
 		}
+		m.traffic.sample(time.Now())
 		if !m.fault.Load() {
 			if err := m.flush(time.Since(lastCheckpoint) >= 5*time.Minute); err != nil {
+				m.stopErr = err
 				m.fault.Store(true)
 				slog.Error("Usage persistence failed; managed traffic blocked", "event", "billing.storage", "stage", "flush", "cause", logging.Cause(err), "closing", closing)
 				m.mu.RLock()
@@ -56,6 +62,9 @@ func (m *PolicyManager) runWriter() {
 			}
 		}
 		if closing {
+			if m.fault.Load() && m.stopErr == nil {
+				m.stopErr = errors.New("ledger unavailable at shutdown")
+			}
 			return
 		}
 	}
@@ -69,7 +78,8 @@ func (m *PolicyManager) flush(checkpoint bool) error {
 		accounts[k] = a
 	}
 	m.mu.RUnlock()
-	changed := map[string]Usage{}
+	changed := make(map[string]Usage, len(m.archive))
+	maps.Copy(changed, m.archive)
 	now := time.Now().UTC()
 	trafficAllowed := m.allowClientTraffic()
 	for k, a := range accounts {
@@ -82,12 +92,10 @@ func (m *PolicyManager) flush(checkpoint bool) error {
 		}
 		if a.dirty || a.usage.Connections != len(a.sessions) || a.usage.State != a.state(now) {
 			u := a.usage
+			u.archived = false
 			u.Connections = len(a.sessions)
 			u.State = a.state(now)
 			changed[k] = u
-			a.usage.Connections = u.Connections
-			a.usage.State = u.State
-			a.dirty = false
 		}
 		a.mu.Unlock()
 	}
@@ -113,6 +121,14 @@ func (m *PolicyManager) flush(checkpoint bool) error {
 	if err := m.store.commit(b, m.sequence); err != nil {
 		return err
 	}
+	m.archive = nil
+	for identity, committed := range changed {
+		account := accounts[identity]
+		account.mu.Lock()
+		account.usage.Connections, account.usage.State, account.usage.archived = committed.Connections, committed.State, committed.archived
+		account.dirty = account.usage != committed || len(account.sessions) != committed.Connections || account.state(now) != committed.State
+		account.mu.Unlock()
+	}
 	// Reports advance only after the whole SQLite transaction commits.
 	m.durableMu.Lock()
 	for k, u := range changed {
@@ -130,16 +146,66 @@ func (m *PolicyManager) flush(checkpoint bool) error {
 	}
 	return nil
 }
+func (m *PolicyManager) reportRows() []Usage {
+	var identities, revoked []string
+	for identity, usage := range m.durable {
+		if usage.archived {
+			continue
+		}
+		if usage.State == "revoked" {
+			revoked = append(revoked, identity)
+		} else {
+			identities = append(identities, identity)
+		}
+	}
+	slices.Sort(identities)
+	slices.Sort(revoked)
+	identities = append(identities, revoked...)
+	rows := make([]Usage, 0, min(len(identities), 4096))
+	remaining := 2 << 20
+	for _, identity := range identities {
+		usage := m.durable[identity]
+		encoded, _ := json.Marshal(usage)
+		remaining -= len(encoded) + 1
+		if remaining < 0 || len(rows) == 4096 {
+			break
+		}
+		rows = append(rows, usage)
+	}
+	return rows
+}
+
+func (m *PolicyManager) Acknowledge(generation, sequence string) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	if m.generation != generation || sequence != strconv.FormatUint(m.sequence, 10) {
+		return
+	}
+	m.archive = map[string]Usage{}
+	for _, usage := range m.reportRows() {
+		if usage.State == "revoked" {
+			usage.archived = true
+			m.archive[key(usage.UserUUID, usage.InboundID)] = usage
+		}
+	}
+}
+
 func (m *PolicyManager) Report() map[string]any {
 	m.durableMu.RLock()
 	defer m.durableMu.RUnlock()
-	rows := make([]Usage, 0, len(m.durable))
-	for _, u := range m.durable {
-		rows = append(rows, u)
-	}
+	rows := m.reportRows()
 	days := m.durableTraffic
 	if days == nil {
 		days = TrafficDays{}
 	}
-	return map[string]any{"client_traffic_days": days, "generation": m.generation, "sequence": strconv.FormatUint(m.sequence, 10), "records": rows, "storage_error": !m.Healthy(), "ledger_protocol": 1, "ip_policy_version": 1, "source_geoip": true, "recovery_id": m.recoveryID}
+	m.traffic.mu.Lock()
+	sampleError := m.traffic.sampleError
+	m.traffic.mu.Unlock()
+	report := map[string]any{"client_traffic_days": days, "generation": m.generation, "sequence": strconv.FormatUint(m.sequence, 10), "records": rows, "storage_error": !m.Healthy(), "client_traffic_source": "interface", "ledger_protocol": 1, "ip_policy_version": 1, "source_geoip": true, "inbound_ip_filter": true, "recovery_id": m.recoveryID, "client_traffic_sample_error": sampleError, "recovery_chunks": true, "recovery_digest": m.recoveryDigest}
+	report["ledger_ack_supported"] = true
+	if m.staging != nil {
+		report["recovery_cursor"] = len(m.staging.Records)
+		report["recovery_cursor_id"] = m.staging.ID
+	}
+	return report
 }

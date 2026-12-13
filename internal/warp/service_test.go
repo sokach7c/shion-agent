@@ -11,6 +11,19 @@ import (
 	"github.com/sokach7c/shion-agent/internal/logging"
 )
 
+func TestWarpTargetStrategies(t *testing.T) {
+	service := &Service{state: &State{ClientID: "AQID"}}
+	entries, err := service.BuildOutbounds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, strategy := range []string{"ForceIPv4v6", "ForceIPv6v4"} {
+		if entries[index]["targetStrategy"] != strategy || entries[index]["settings"].(map[string]any)["domainStrategy"] != nil {
+			t.Fatalf("invalid WARP strategy at %d", index)
+		}
+	}
+}
+
 func TestUnreadableStateBlocksRefresh(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "warp.json"), []byte("broken"), 0600); err != nil {

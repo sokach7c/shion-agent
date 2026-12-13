@@ -21,6 +21,24 @@ import (
 	"github.com/sokach7c/shion-agent/internal/securechan"
 )
 
+func testAAD(req *http.Request, client *Client, request []byte) []byte {
+	return securechan.PushAAD(strings.TrimPrefix(req.URL.Path, "/api/v1/remote/"), securechan.PushIdentity(client.instanceID, client.machineID), request)
+}
+
+func TestPushContextRejectsSubstitution(t *testing.T) {
+	agent, controller := sessionPair(t)
+	identity := securechan.PushIdentity("one", "machine")
+	request, _ := agent.EncryptWithAAD(nil, securechan.PushAAD("heartbeat", identity, nil))
+	for _, aad := range [][]byte{securechan.PushAAD("disconnect", identity, nil), securechan.PushAAD("heartbeat", securechan.PushIdentity("two", "machine"), nil), securechan.PushAAD("heartbeat", identity, request)} {
+		if _, err := controller.DecryptWithAAD(request, aad); err == nil {
+			t.Fatal("accepted wrong context")
+		}
+	}
+	if _, err := controller.DecryptWithAAD(request, securechan.PushAAD("heartbeat", identity, nil)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func sessionPair(t *testing.T) (*securechan.Session, *securechan.Session) {
 	t.Helper()
 	shared, agent, master := make([]byte, 32), make([]byte, 32), make([]byte, 32)
@@ -40,6 +58,7 @@ func TestBusinessErrorsPreserveHTTPSession(t *testing.T) {
 	for _, status := range []int{400, 401, 404, 409, 422, 500} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			agent, controller := sessionPair(t)
+			var c *Client
 			calls := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
@@ -47,14 +66,14 @@ func TestBusinessErrorsPreserveHTTPSession(t *testing.T) {
 					t.Error("unexpected re-handshake")
 				}
 				data, _ := io.ReadAll(r.Body)
-				if _, err := controller.Decrypt(data); err != nil {
+				if _, err := controller.DecryptWithAAD(data, testAAD(r, c, nil)); err != nil {
 					t.Error(err)
 				}
 				if calls == 1 {
 					w.WriteHeader(status)
 					return
 				}
-				reply, err := controller.Encrypt([]byte(`{"ok":true}`))
+				reply, err := controller.EncryptWithAAD([]byte(`{"ok":true}`), testAAD(r, c, data))
 				if err != nil {
 					t.Error(err)
 				}
@@ -62,7 +81,7 @@ func TestBusinessErrorsPreserveHTTPSession(t *testing.T) {
 				_, _ = w.Write(reply)
 			}))
 			defer server.Close()
-			c := newTestClient(t, &config.Config{MasterURL: server.URL, Token: "test"})
+			c = newTestClient(t, &config.Config{MasterURL: server.URL, Token: "test"})
 			c.httpSession = agent
 			_, err := c.doEncryptedHTTP(context.Background(), server.URL+"/api/v1/remote/probe/sync", []byte(`{}`))
 			if err == nil || c.httpSession != agent {
@@ -126,11 +145,12 @@ func TestProbeMissingModuleBackoff(t *testing.T) {
 }
 
 func TestSlowProbeDoesNotBlockEncryptedHTTP(t *testing.T) {
+	var c *Client
 	session, controller := sessionPair(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		if _, err := controller.Decrypt(raw); err != nil {
+		if _, err := controller.DecryptWithAAD(raw, testAAD(r, c, nil)); err != nil {
 			t.Error(err)
 			w.WriteHeader(400)
 			return
@@ -139,7 +159,7 @@ func TestSlowProbeDoesNotBlockEncryptedHTTP(t *testing.T) {
 			close(entered)
 			<-release
 		}
-		reply, err := controller.Encrypt([]byte(`{"ok":true}`))
+		reply, err := controller.EncryptWithAAD([]byte(`{"ok":true}`), testAAD(r, c, raw))
 		if err != nil {
 			t.Error(err)
 			return
@@ -151,7 +171,7 @@ func TestSlowProbeDoesNotBlockEncryptedHTTP(t *testing.T) {
 	var once sync.Once
 	releaseProbe := func() { once.Do(func() { close(release) }) }
 	defer releaseProbe()
-	c := newTestClient(t, &config.Config{MasterURL: server.URL, Token: "test"})
+	c = newTestClient(t, &config.Config{MasterURL: server.URL, Token: "test"})
 	c.httpSession = session
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -202,7 +222,8 @@ func TestOldHTTPExchangeCannotInvalidateNewSession(t *testing.T) {
 				if kind == "network" {
 					return nil, errors.New("old transport failed")
 				}
-				reply, _ := controller.Encrypt([]byte(`{}`))
+				raw, _ := io.ReadAll(r.Body)
+				reply, _ := controller.EncryptWithAAD([]byte(`{}`), testAAD(r, c, raw))
 				status := 200
 				if kind == "decrypt" {
 					reply = []byte("broken")
@@ -232,6 +253,7 @@ func TestOldHTTPExchangeCannotInvalidateNewSession(t *testing.T) {
 }
 
 func TestHTTPHandshakeSerializesAndRecoversAfterExpiry(t *testing.T) {
+	var c *Client
 	key, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -279,7 +301,11 @@ func TestHTTPHandshakeSerializesAndRecoversAfterExpiry(t *testing.T) {
 			handshakes++
 			expired = false
 			w.Header().Set("X-Key-Exchange", base64.StdEncoding.EncodeToString(master)+"|"+base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, master)))
-			w.Header().Set("X-Key-Exchange-Signature", signHandshake(privateKey, securechan.HandshakeHTTPPush, public, master))
+			identity := securechan.PushIdentity(body["instance_id"].(string), body["machine_id"].(string))
+			if identity != r.Header.Get("X-Push-Identity") || r.Header.Get("Authorization") != securechan.HTTPProof("test", "shion-http-push-v1", append(public, identity...)) {
+				t.Error("wrong identity binding")
+			}
+			w.Header().Set("X-Key-Exchange-Signature", signHandshake(privateKey, securechan.HandshakeHTTPPush+"\n"+identity, public, master))
 			_, _ = w.Write([]byte(`{}`))
 			return
 		}
@@ -293,12 +319,12 @@ func TestHTTPHandshakeSerializesAndRecoversAfterExpiry(t *testing.T) {
 			w.WriteHeader(412)
 			return
 		}
-		if _, err := controller.Decrypt(raw); err != nil {
+		if _, err := controller.DecryptWithAAD(raw, testAAD(r, c, nil)); err != nil {
 			t.Error(err)
 			w.WriteHeader(400)
 			return
 		}
-		reply, err := controller.Encrypt([]byte(`{}`))
+		reply, err := controller.EncryptWithAAD([]byte(`{}`), testAAD(r, c, raw))
 		if err != nil {
 			t.Error(err)
 			w.WriteHeader(500)
@@ -308,7 +334,7 @@ func TestHTTPHandshakeSerializesAndRecoversAfterExpiry(t *testing.T) {
 		_, _ = w.Write(reply)
 	}))
 	defer server.Close()
-	c := newTestClient(t, &config.Config{MasterURL: server.URL, Token: "test", MasterPublicKey: base64.StdEncoding.EncodeToString(key)})
+	c = newTestClient(t, &config.Config{MasterURL: server.URL, Token: "test", MasterPublicKey: base64.StdEncoding.EncodeToString(key)})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 8)

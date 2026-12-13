@@ -73,7 +73,8 @@ func (m *Manager) handleLedgerRecovery(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, http.StatusConflict, "ledger recovery not applied")
 		return
 	}
-	httpapi.JSON(w, http.StatusOK, map[string]bool{"persisted": true})
+	persisted := m.policies.MatchesLedger(recovery.Generation, recovery.ID)
+	httpapi.JSON(w, http.StatusOK, map[string]bool{"persisted": persisted, "staged": !persisted})
 }
 
 func (m *Manager) handleAuthorization(w http.ResponseWriter, r *http.Request) {

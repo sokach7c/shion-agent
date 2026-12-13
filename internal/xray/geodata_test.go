@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync/atomic"
@@ -17,6 +18,19 @@ import (
 	"github.com/sokach7c/shion-agent/internal/xray/policy"
 	"github.com/xtls/xray-core/common/platform"
 )
+
+func TestStringListGEOAndValidationEnvironment(t *testing.T) {
+	needed, err := requirements(`{"routing":{"rules":[{"ip":"geoip:!us,!geoip:jp", "domain":"geosite:cn@ads,geosite:!tw"},{"sourceIP":["geoip:cn"]}]},"dns":{"servers":[{"domains":["geosite:ads"]}]}}`)
+	if err != nil || !reflect.DeepEqual(needed, geodata.Requirements{"geoip": {"CN", "JP", "US"}, "geosite": {"ADS", "CN", "TW"}}) {
+		t.Fatal(needed, err)
+	}
+	t.Setenv("SHION_VALIDATE_TEST", "original")
+	manager := New(filepath.Join(t.TempDir(), "state.json"))
+	defer manager.Close()
+	if manager.Validate(publicationFor("1", `{"env":{"SHION_VALIDATE_TEST":"changed"}}`)) == nil || os.Getenv("SHION_VALIDATE_TEST") != "original" {
+		t.Fatal("validation mutated process environment")
+	}
+}
 
 func publicationFor(id, config string) Publication {
 	hash := sha256.Sum256([]byte(config))

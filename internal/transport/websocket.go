@@ -41,6 +41,9 @@ func (p *peer) send(kind string, payload any) error {
 	if err != nil {
 		return err
 	}
+	if len(data) > MaxMessageSize {
+		return fmt.Errorf("encrypted frame exceeds size limit")
+	}
 	_ = p.conn.SetWriteDeadline(time.Now().Add(WebSocketWriteDeadline))
 	return p.conn.WriteMessage(websocket.BinaryMessage, data)
 }

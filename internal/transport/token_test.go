@@ -374,6 +374,7 @@ func TestWSManagedExchangeXrayWaitsForWSWithoutHTTPRace(t *testing.T) {
 }
 
 func TestStopReleasesHTTPSessionOnDisconnect(t *testing.T) {
+	var c *Client
 	agentSession, controllerSession := sessionPair(t)
 	var disconnected atomic.Bool
 	var gotID atomic.Value
@@ -387,7 +388,7 @@ func TestStopReleasesHTTPSessionOnDisconnect(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		plain, err := controllerSession.Decrypt(body)
+		plain, err := controllerSession.DecryptWithAAD(body, testAAD(r, c, nil))
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -396,13 +397,13 @@ func TestStopReleasesHTTPSessionOnDisconnect(t *testing.T) {
 		_ = json.Unmarshal(plain, &payload)
 		gotID.Store(payload["instance_id"])
 		disconnected.Store(true)
-		reply, _ := controllerSession.Encrypt([]byte(`{"success":true}`))
+		reply, _ := controllerSession.EncryptWithAAD([]byte(`{"success":true}`), testAAD(r, c, body))
 		w.Header().Set("X-Encrypted", "1")
 		_, _ = w.Write(reply)
 	}))
 	defer server.Close()
 
-	c := newTestClient(t, &config.Config{MasterURL: server.URL, Token: "test", ConnectionMode: "http"})
+	c = newTestClient(t, &config.Config{MasterURL: server.URL, Token: "test", ConnectionMode: "http"})
 	c.httpSession = agentSession
 	c.Stop()
 

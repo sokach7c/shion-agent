@@ -20,16 +20,37 @@ func ParseConfig(data []byte) (*conf.Config, error) {
 	// Canonicalize embedded RawMessage values so formatting is not a runtime change.
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	var document map[string]interface{}
-	if err := decoder.Decode(&document); err != nil {
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') {
+		return nil, fmt.Errorf("xray config must be a JSON object")
+	}
+	document := map[string]any{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, fmt.Errorf("invalid xray config key")
+		}
+		switch key {
+		case "transport", "log", "routing", "dns", "inbounds", "outbounds", "policy", "api", "metrics", "stats", "reverse", "fakeDns", "observatory", "burstObservatory", "version", "geodata", "_shion":
+		default:
+			return nil, fmt.Errorf("unknown xray config key")
+		}
+		if _, exists := document[key]; exists {
+			return nil, fmt.Errorf("duplicate xray config key")
+		}
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		document[key] = value
+	}
+	if _, err := decoder.Token(); err != nil {
 		return nil, err
 	}
 	var trailing interface{}
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return nil, fmt.Errorf("xray config must contain one JSON object")
-	}
-	if document == nil {
-		return nil, fmt.Errorf("xray config must be a JSON object")
 	}
 	// Runtime capability, independent of probe scheduling. Never mutate the signed publication.
 	document["stats"] = map[string]interface{}{}

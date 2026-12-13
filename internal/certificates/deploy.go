@@ -2,14 +2,17 @@
 package certificates
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -24,6 +27,7 @@ import (
 	"github.com/sokach7c/shion-agent/internal/logging"
 	"github.com/sokach7c/shion-agent/internal/receipts"
 	"github.com/sokach7c/shion-agent/internal/strictjson"
+	"golang.org/x/sys/unix"
 )
 
 type Request struct {
@@ -59,6 +63,7 @@ type receipt struct {
 	Result        Result `json:"result"`
 }
 type oldFile struct {
+	parent *os.File
 	Path   string
 	Data   []byte
 	Mode   uint32
@@ -144,16 +149,68 @@ func (s *Service) save(id string, r receipt, protected ...string) error {
 	}
 	return receipts.Prune(s.dir, 50, append(protected, id)...)
 }
-func (s *Service) restore(j journal) error {
-	for _, f := range j.Files {
-		if err := safePath(f.Path); err != nil {
+func (j *journal) close() {
+	for _, file := range j.Files {
+		if file.parent != nil {
+			file.parent.Close()
+		}
+	}
+}
+
+func (s *Service) bind(j *journal) error {
+	for _, file := range j.Files {
+		if !s.allowedPath(file.Path) {
+			return ErrPathNotAllowed
+		}
+		if err := safePath(file.Path); err != nil {
 			return err
 		}
+	}
+	for index := range j.Files {
+		file := &j.Files[index]
+		parent, err := fsutil.OpenParent(file.Path)
+		if err != nil {
+			return err
+		}
+		file.parent = parent
+	}
+	return nil
+}
+
+func (file *oldFile) read() error {
+	fd, err := unix.Openat(int(file.parent.Fd()), filepath.Base(file.Path), unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err == unix.ENOENT {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	current := os.NewFile(uintptr(fd), file.Path)
+	defer current.Close()
+	info, err := current.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("unsafe certificate file")
+	}
+	file.Data, err = io.ReadAll(io.LimitReader(current, 1<<20+1))
+	if len(file.Data) > 1<<20 {
+		return fmt.Errorf("existing certificate file exceeds limit")
+	}
+	file.Mode, file.Exists = uint32(info.Mode().Perm()), true
+	return err
+}
+
+func (s *Service) restore(j journal) error {
+	for _, f := range j.Files {
 		if f.Exists {
-			if err := atomic(f.Path, f.Data, os.FileMode(f.Mode)); err != nil {
+			if err := fsutil.WriteAt(f.parent, f.Path, f.Data, os.FileMode(f.Mode)); err != nil {
 				return err
 			}
-		} else if err := os.Remove(f.Path); err != nil && !os.IsNotExist(err) {
+		} else if err := unix.Unlinkat(int(f.parent.Fd()), filepath.Base(f.Path), 0); err != nil && err != unix.ENOENT {
+			return err
+		} else if err := f.parent.Sync(); err != nil {
 			return err
 		}
 	}
@@ -195,6 +252,10 @@ func (s *Service) recover() error {
 	if r.Result.FileStatus == "success" {
 		return s.clearJournal()
 	}
+	defer j.close()
+	if err := s.bind(&j); err != nil {
+		return err
+	}
 	return s.restore(j)
 }
 func (s *Service) Deploy(ctx context.Context, q Request, reload func() (bool, error)) (Result, error) {
@@ -214,7 +275,20 @@ func (s *Service) Deploy(ctx context.Context, q Request, reload func() (bool, er
 		failed.Error = "command_disabled"
 		return failed, ErrCommandDisabled
 	}
-	pair, err := tls.X509KeyPair([]byte(q.Certificate), []byte(q.Key))
+	var chain bytes.Buffer
+	for rest := bytes.TrimSpace([]byte(q.Certificate)); len(rest) > 0; {
+		block, tail := pem.Decode(rest)
+		if block == nil || !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----")) || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || bytes.Count(rest[:len(rest)-len(tail)], []byte("-----BEGIN ")) != 1 {
+			return failed, fmt.Errorf("invalid certificate PEM")
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return failed, fmt.Errorf("invalid certificate")
+		}
+		chain.Write(pem.EncodeToMemory(block))
+		rest = bytes.TrimSpace(tail)
+	}
+	q.Certificate = chain.String()
+	pair, err := tls.X509KeyPair(chain.Bytes(), []byte(q.Key))
 	if err != nil {
 		return failed, fmt.Errorf("invalid certificate pair")
 	}
@@ -222,16 +296,15 @@ func (s *Service) Deploy(ctx context.Context, q Request, reload func() (bool, er
 	if err != nil || time.Now().Before(leaf.NotBefore) || !time.Now().Before(leaf.NotAfter) {
 		return failed, fmt.Errorf("certificate is not currently valid")
 	}
-	for _, p := range []string{q.CertificatePath, q.KeyPath} {
-		if err := safePath(p); err != nil {
-			return failed, err
-		}
-		if !s.allowedPath(p) {
-			failed.Error = "path_not_allowed"
-			return failed, ErrPathNotAllowed
-		}
-	}
 	if err := s.recover(); err != nil {
+		return failed, err
+	}
+	j := journal{ID: q.ID, Files: []oldFile{{Path: q.CertificatePath}, {Path: q.KeyPath}}}
+	defer j.close()
+	if err := s.bind(&j); err != nil {
+		if errors.Is(err, ErrPathNotAllowed) {
+			failed.Error = "path_not_allowed"
+		}
 		return failed, err
 	}
 	raw, _ := json.Marshal(q)
@@ -268,6 +341,11 @@ func (s *Service) Deploy(ctx context.Context, q Request, reload func() (bool, er
 	bindingSum := sha256.Sum256(bindingRaw)
 	r := receipt{Digest: digest, BindingDigest: hex.EncodeToString(bindingSum[:]), Result: failed}
 	r.Result.Status = "running"
+	for index := range j.Files {
+		if err := j.Files[index].read(); err != nil {
+			return failed, err
+		}
+	}
 	if err := s.save(q.ID, r, q.RetryOf); err != nil {
 		return failed, err
 	}
@@ -283,30 +361,11 @@ func (s *Service) Deploy(ctx context.Context, q Request, reload func() (bool, er
 		if json.Unmarshal(raw, &previous) != nil || previous.BindingDigest != r.BindingDigest || previous.Result.FileStatus != "success" || (previous.Result.CommandStatus != "failed" && previous.Result.CommandStatus != "timeout") {
 			return failed, fmt.Errorf("command retry not allowed")
 		}
-		cert, e1 := os.ReadFile(q.CertificatePath)
-		key, e2 := os.ReadFile(q.KeyPath)
-		if e1 != nil || e2 != nil || string(cert) != q.Certificate || string(key) != q.Key {
+		if string(j.Files[0].Data) != q.Certificate || string(j.Files[1].Data) != q.Key {
 			return failed, fmt.Errorf("deployed version changed")
 		}
 		r.Result.FileStatus, r.Result.ReloadStatus = "success", "skipped"
 		return s.runCommand(ctx, q, r)
-	}
-	j := journal{ID: q.ID}
-	for _, p := range []string{q.CertificatePath, q.KeyPath} {
-		old := oldFile{Path: p}
-		info, err := os.Lstat(p)
-		if err == nil {
-			if info.Size() > 1024*1024 {
-				return failed, fmt.Errorf("existing certificate file exceeds limit")
-			}
-			old.Exists = true
-			old.Mode = uint32(info.Mode().Perm())
-			old.Data, err = os.ReadFile(p)
-		}
-		if err != nil && !os.IsNotExist(err) {
-			return failed, err
-		}
-		j.Files = append(j.Files, old)
 	}
 	data, _ := json.Marshal(j)
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
@@ -315,9 +374,9 @@ func (s *Service) Deploy(ctx context.Context, q Request, reload func() (bool, er
 	if err := atomic(filepath.Join(s.dir, "transaction.json"), data, 0600); err != nil {
 		return failed, err
 	}
-	err = logging.Stage("write_certificate", atomic(q.CertificatePath, []byte(q.Certificate), 0644))
+	err = logging.Stage("write_certificate", fsutil.WriteAt(j.Files[0].parent, q.CertificatePath, chain.Bytes(), 0644))
 	if err == nil {
-		err = logging.Stage("write_private_key", atomic(q.KeyPath, []byte(q.Key), 0600))
+		err = logging.Stage("write_private_key", fsutil.WriteAt(j.Files[1].parent, q.KeyPath, []byte(q.Key), 0600))
 	}
 	if err == nil && q.Reload {
 		if reload == nil {

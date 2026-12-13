@@ -11,9 +11,11 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,6 +44,7 @@ type FileState struct {
 	Checked      string `json:"checked_at"`
 	Hash         string `json:"sha256"`
 	Source       string `json:"source_hash"`
+	FetchHash    string `json:"fetch_hash,omitempty"`
 	Refresh      string `json:"refresh_id"`
 	ETag         string `json:"etag,omitempty"`
 	LastModified string `json:"last_modified,omitempty"`
@@ -99,6 +102,7 @@ func New(ctx context.Context, root string, install func(string, string, string) 
 			if err == nil {
 				if hash != state.Hash {
 					state.Source = ""
+					state.FetchHash = ""
 					state.Refresh = ""
 					state.Checked = ""
 					state.ETag, state.LastModified = "", ""
@@ -181,8 +185,8 @@ func (m *Manager) Status() Status {
 	}
 	for _, kind := range []string{"geoip", "geosite"} {
 		file := m.files[kind]
-		// HTTP validators are never exposed through the management API.
-		file.ETag, file.LastModified = "", ""
+		// HTTP validators and download URL hashes are never exposed through the management API.
+		file.FetchHash, file.ETag, file.LastModified = "", "", ""
 		result.Files[kind] = file
 	}
 	return result
@@ -300,7 +304,7 @@ func (m *Manager) Configure(c Config) error {
 		for kind, raw := range map[string]string{"geoip": c.GeoIP, "geosite": c.GeoSite} {
 			state := m.files[kind]
 			// A completed refresh_id acknowledges repeated HTTP/Pull delivery.
-			if raw != "" && (c.Refresh == "" || state.Refresh != c.Refresh || !state.Ready || state.Source != sourceHash(raw) || state.State == "error") {
+			if raw != "" && (c.Refresh == "" || state.Refresh != c.Refresh || !state.Ready || !sourceMatches(state.Source, raw) || state.State == "error") {
 				m.manualRequested[kind] = true
 			}
 		}
@@ -316,9 +320,13 @@ func (m *Manager) Configure(c Config) error {
 	m.config = &c
 	for kind, raw := range map[string]string{"geoip": c.GeoIP, "geosite": c.GeoSite} {
 		state := m.files[kind]
-		state.Matches = state.Ready && (raw == "" || state.Source == sourceHash(raw))
-		changed := previous == nil || previous.Refresh != c.Refresh ||
-			kind == "geoip" && previous.GeoIP != c.GeoIP || kind == "geosite" && previous.GeoSite != c.GeoSite
+		state.Matches = state.Ready && (raw == "" || sourceMatches(state.Source, raw))
+		urlChanged := previous != nil && (kind == "geoip" && previous.GeoIP != c.GeoIP || kind == "geosite" && previous.GeoSite != c.GeoSite)
+		if urlChanged {
+			// Switching mirrors or CDN prefixes keeps verified cached data valid while dropping old proxy validators.
+			state.FetchHash, state.ETag, state.LastModified = "", "", ""
+		}
+		changed := previous == nil || previous.Refresh != c.Refresh || urlChanged
 		if previous == nil || previous.Hours != c.Hours {
 			m.jitter[kind] = time.Duration(rand.Int64N(int64(time.Duration(c.Hours)*time.Hour/10) + 1))
 		}
@@ -463,8 +471,14 @@ func (m *Manager) update(ctx context.Context, c Config, kind, raw string) error 
 	m.mu.Unlock()
 	etag, modified := "", ""
 	// Validators apply only to this source and a verified local file.
-	if previous.Ready && previous.Source == sourceHash(raw) {
-		if actual, e := digest(filepath.Join(m.root, kind+".dat")); e == nil && actual == previous.Hash {
+	if previous.Ready {
+		if actual, e := digest(filepath.Join(m.root, kind+".dat")); e != nil || actual != previous.Hash {
+			m.mu.Lock()
+			state := m.files[kind]
+			state.Ready, state.Matches = false, false
+			m.files[kind] = state
+			m.mu.Unlock()
+		} else if previous.FetchHash == sha256Hex(raw) || previous.FetchHash == "" && previous.Source == sha256Hex(raw) {
 			etag, modified = previous.ETag, previous.LastModified
 		}
 	}
@@ -477,11 +491,7 @@ func (m *Manager) update(ctx context.Context, c Config, kind, raw string) error 
 	}
 	hash := previous.Hash
 	var codes map[string]bool
-	if downloaded.NotModified {
-		if actual, e := digest(filepath.Join(m.root, kind+".dat")); e != nil || actual != previous.Hash {
-			return failure("invalid_data")
-		}
-	} else {
+	if !downloaded.NotModified {
 		codes, err = categories(temporary, kind)
 		if err != nil {
 			return logging.Stage("validate_data", err)
@@ -506,12 +516,21 @@ func (m *Manager) update(ctx context.Context, c Config, kind, raw string) error 
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	changed := !previous.Ready || hash != previous.Hash
-	if !downloaded.NotModified && changed {
-		if err = m.install(kind, temporary, filepath.Join(m.root, kind+".dat")); err != nil {
+	destination := filepath.Join(m.root, kind+".dat")
+	actual, diskErr := digest(destination)
+	if diskErr != nil || actual != hash {
+		if downloaded.NotModified {
+			m.checkInstalled(kind)
+			return failure("invalid_data")
+		}
+		if err = m.install(kind, temporary, destination); err != nil {
 			// A failed rollback must not advertise the prior file as still usable.
 			m.checkInstalled(kind)
 			return logging.Stage("install_data", err)
+		}
+		if actual, err := digest(destination); err != nil || actual != hash {
+			m.checkInstalled(kind)
+			return failure("invalid_data")
 		}
 	}
 	m.mu.Lock()
@@ -541,6 +560,7 @@ func (m *Manager) update(ctx context.Context, c Config, kind, raw string) error 
 	s.Checked = now
 	s.Hash = hash
 	s.Source = sourceHash(raw)
+	s.FetchHash = sha256Hex(raw)
 	s.Refresh = c.Refresh
 	m.files[kind] = s
 	m.failures[kind] = 0
@@ -556,11 +576,53 @@ func (m *Manager) update(ctx context.Context, c Config, kind, raw string) error 
 	slog.Info("GEO data installed", "event", "geodata.updated", "kind", kind, "sha256", hash, "revision", c.Revision)
 	return nil
 }
-func sourceHash(raw string) string {
+func sha256Hex(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
+
+func isGitHubHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	return host == "github.com" || host == "githubusercontent.com" || strings.HasSuffix(host, ".github.com") || strings.HasSuffix(host, ".githubusercontent.com")
+}
+
+// canonicalSource unwraps HTTPS CDN proxy prefixes around built-in GitHub asset URLs
+// so toggling CDN acceleration preserves already verified local DAT caches.
+func canonicalSource(raw string) string {
+	outer, err := url.Parse(raw)
+	if err != nil || outer.Scheme != "https" || outer.Host == "" {
+		return raw
+	}
+	idx := strings.Index(outer.Path, "/https://")
+	if idx < 0 {
+		return raw
+	}
+	candidate := outer.Path[idx+1:]
+	if outer.RawQuery != "" {
+		candidate += "?" + outer.RawQuery
+	}
+	inner, err := url.Parse(candidate)
+	if err != nil || inner.Scheme != "https" || inner.Host == "" || inner.Path == "" || !isGitHubHost(inner.Hostname()) {
+		return raw
+	}
+	return candidate
+}
+
+func sourceHash(raw string) string {
+	return sha256Hex(canonicalSource(raw))
+}
+
+func sourceMatches(recorded, raw string) bool {
+	return recorded != "" && (recorded == sourceHash(raw) || recorded == sha256Hex(raw))
+}
 func digest(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", failure("invalid_data")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err

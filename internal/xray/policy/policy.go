@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +38,7 @@ type Policy struct {
 	ResetSequence     string       `json:"reset_sequence"`
 }
 type Usage struct {
+	archived      bool
 	UserUUID      string    `json:"user_uuid"`
 	InboundID     string    `json:"inbound_id"`
 	Uplink        int64     `json:"uplink,string"`
@@ -52,8 +52,7 @@ type Usage struct {
 	State         string    `json:"state"`
 }
 type account struct {
-	geoCategories            []*sourceCategory
-	prefixes                 []netip.Prefix
+	filter                   compiledSourceFilter
 	observedUp, observedDown uint64
 	observationOverflow      bool
 	mu                       sync.Mutex
@@ -65,9 +64,11 @@ type account struct {
 	dirty                    bool
 }
 type PolicyManager struct {
+	staging            *Recovery
 	traffic            clientTraffic
 	durableTraffic     TrafficDays
 	sourceCategories   map[string]*sourceCategory
+	inboundFilters     map[string]compiledSourceFilter
 	observationEpoch   string
 	observationStarted time.Time
 	lease              atomic.Pointer[time.Time]
@@ -84,11 +85,13 @@ type PolicyManager struct {
 	fault              atomic.Bool
 	stop               chan struct{}
 	done               chan struct{}
+	stopErr            error
 	once               sync.Once
 	durableMu          sync.RWMutex
 	writeMu            sync.Mutex // serializes usage and recovery transactions
 	store              *ledgerStore
 	durable            map[string]Usage
+	archive            map[string]Usage
 	generation         string
 	sequence           uint64
 	recoveryID         string
@@ -118,6 +121,7 @@ func New(path string) *PolicyManager {
 		slog.Info("Usage ledger ready", "event", "billing.load", "storage", "sqlite", "restored", restored, "sequence", strconv.FormatUint(m.sequence, 10), "records", len(m.durable))
 	}
 	m.markPersisted()
+	m.traffic.sample(time.Now()) // interface baseline; counting starts with an authorization
 	go m.runWriter()
 	return m
 }
@@ -133,13 +137,13 @@ func (m *PolicyManager) RequireLedger() {
 }
 
 type Session struct {
-	manager    *PolicyManager
-	account    *account
-	ctx        context.Context
-	cancel     context.CancelFunc
-	close      func()
-	once       sync.Once
-	tag, email string
+	manager            *PolicyManager
+	account            *account
+	ctx                context.Context
+	cancel             context.CancelFunc
+	close              func()
+	once               sync.Once
+	tag, email, source string
 }
 
 // RouteIdentity has no user record or billing account. Only an explicitly
@@ -147,8 +151,9 @@ type Session struct {
 const RouteIdentity = "shion-route"
 
 type InboundGuard struct {
-	Tag   string
-	Route bool
+	IPFilter SourceFilter
+	Tag      string
+	Route    bool
 }
 
 func ManagedIdentity(email string) bool {
@@ -179,7 +184,10 @@ func ValidatePolicies(policies []Policy) error {
 		if _, err := strconv.ParseUint(p.ResetSequence, 10, 63); err != nil {
 			return fmt.Errorf("invalid reset")
 		}
-		if _, err := p.sourcePrefixes(); err != nil {
+		if p.IPLimit < 0 || p.IPLimit > 1000000 {
+			return fmt.Errorf("invalid source IP policy")
+		}
+		if _, err := ValidateSourceFilter(p.IPFilter); err != nil {
 			return err
 		}
 		seen[k] = true
@@ -241,6 +249,9 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 	if err := ValidatePolicies(policies); err != nil {
 		return err
 	}
+	if err := ValidateInboundGuards(guards); err != nil {
+		return err
+	}
 	if m.fault.Load() {
 		return fmt.Errorf("ledger unavailable")
 	}
@@ -252,9 +263,13 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 	active := map[*account]bool{}
 	m.guarded = map[string]bool{}
 	m.routes = map[string]bool{}
+	m.inboundFilters = map[string]compiledSourceFilter{}
 	for _, guard := range guards {
 		m.guarded[guard.Tag] = true
 		m.routes[guard.Tag] = guard.Route
+		if guard.IPFilter.Mode == "allow" || guard.IPFilter.Mode == "deny" {
+			m.inboundFilters[guard.Tag] = m.compileSourceFilter(guard.IPFilter, categories)
+		}
 	}
 	m.passthroughMu.Lock()
 	for s := range m.passthrough {
@@ -262,7 +277,7 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 		if s.email == RouteIdentity {
 			revoked = !m.routes[s.tag]
 		}
-		if revoked {
+		if revoked || m.inboundFilters[s.tag].check(s.source) != nil {
 			s.cancel()
 			go s.Close()
 		}
@@ -279,24 +294,9 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 		if a.policy.CredentialVersion != p.CredentialVersion {
 			a.revoke()
 		}
-		oldResetDay := a.policy.ResetDay
-		a.prefixes, _ = p.sourcePrefixes()
-		a.geoCategories = nil
-		for _, token := range p.IPFilter.Entries {
-			if !strings.HasPrefix(token, "geoip:") {
-				continue
-			}
-			category := categories[token]
-			if category == nil {
-				category = m.sourceCategories[token]
-				if category == nil {
-					category = &sourceCategory{token: token}
-					category.load()
-				}
-				categories[token] = category
-			}
-			a.geoCategories = append(a.geoCategories, category)
-		}
+		before := a.usage
+		now := time.Now().UTC()
+		a.filter = m.compileSourceFilter(p.IPFilter, categories)
 		a.policy = p
 		a.active = true
 		limit := rate.Inf
@@ -311,42 +311,40 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 			a.usage.Downlink = 0
 			a.usage.Billed = 0
 			a.usage.Remainder = 0
-			a.usage.PeriodStart = time.Now().UTC()
+			a.usage.PeriodStart = now
 			a.usage.ResetSequence = p.ResetSequence
 		}
 		if p.MonthlyReset {
-			// A loaded/recovered account has no policy yet (day == 0). Keep its
-			// persisted boundary so advance() can perform an overdue monthly reset.
-			if a.usage.NextReset.IsZero() || (oldResetDay != 0 && oldResetDay != p.ResetDay) {
-				a.usage.NextReset = nextMonthly(time.Now().UTC(), p.ResetDay)
+			if newReset <= oldReset {
+				a.advance(now)
 			}
+			a.usage.NextReset = nextMonthly(now, p.ResetDay)
 		} else {
 			a.usage.NextReset = time.Time{}
 		}
-		a.advance(time.Now().UTC())
-		if a.state(time.Now().UTC()) != "active" {
+		if a.state(now) != "active" {
 			a.revoke()
-		} else if p.ConnectionLimit > 0 && int64(len(a.sessions)) > p.ConnectionLimit {
-			excess := int64(len(a.sessions)) - p.ConnectionLimit
-			for session := range a.sessions {
-				if excess == 0 {
-					break
+		} else {
+			var kept int64
+			for s := range a.sessions {
+				if m.inboundFilters[s.tag].check(s.source) != nil || p.ConnectionLimit > 0 && kept >= p.ConnectionLimit {
+					s.cancel()
+					go s.Close()
+				} else {
+					kept++
 				}
-				session.cancel()
-				go session.Close()
-				excess--
 			}
 		}
-		a.dirty = true
+		a.dirty = a.dirty || before != a.usage || a.usage.State != a.state(now)
 		a.mu.Unlock()
 		lookup[identity(p.Tag, p.Email)] = a
 		active[a] = true
 	}
 	for _, a := range m.accounts {
-		if !active[a] {
+		if !active[a] && a.active {
 			a.mu.Lock()
 			a.active = false
-			a.geoCategories = nil
+			a.filter = compiledSourceFilter{}
 			a.dirty = true
 			a.revoke()
 			a.mu.Unlock()
@@ -429,8 +427,12 @@ func (m *PolicyManager) Open(ctx context.Context, tag, email, source string, clo
 		m.mu.RUnlock()
 		return nil, fmt.Errorf("authorization missing")
 	}
+	if err := m.inboundFilters[tag].check(source); err != nil {
+		m.mu.RUnlock()
+		return nil, err
+	}
 	child, cancel := context.WithCancel(ctx)
-	s := &Session{manager: m, account: a, ctx: child, cancel: cancel, close: closeConnection, tag: tag, email: email}
+	s := &Session{manager: m, account: a, ctx: child, cancel: cancel, close: closeConnection, tag: tag, email: email, source: source}
 	if a == nil {
 		m.passthroughMu.Lock()
 		m.passthrough[s] = true
@@ -439,25 +441,40 @@ func (m *PolicyManager) Open(ctx context.Context, tag, email, source string, clo
 	} else {
 		a.mu.Lock()
 		p := a.policy
-		err := a.checkSource(source)
+		err := a.filter.check(source)
 		a.mu.Unlock()
 		m.mu.RUnlock()
-		// Admission may wait on SQLite. No manager/account lock is held here.
-		if err == nil {
-			err = m.admitSource(ctx, p, source)
-		}
 		if err != nil {
 			cancel()
 			return nil, err
 		}
+		var commit func() error
+		if p.IPLimit > 0 {
+			tx, err := m.store.db.BeginTx(ctx, nil)
+			if err != nil {
+				cancel()
+				return nil, err
+			}
+			defer tx.Rollback()
+			if err := admitSource(ctx, tx, p, source); err != nil {
+				cancel()
+				return nil, err
+			}
+			commit = tx.Commit
+		}
 		m.mu.RLock()
 		a.mu.Lock()
 		a.advance(time.Now().UTC())
-		if revision != m.revision || m.LeaseExpired() || !m.allowClientTraffic() || !m.Healthy() || a.state(time.Now().UTC()) != "active" || a.policy.ConnectionLimit > 0 && int64(len(a.sessions)) >= a.policy.ConnectionLimit {
+		if ctx.Err() != nil || revision != m.revision || m.LeaseExpired() || !m.allowClientTraffic() || !m.Healthy() || a.state(time.Now().UTC()) != "active" || a.policy.ConnectionLimit > 0 && int64(len(a.sessions)) >= a.policy.ConnectionLimit {
+			err = fmt.Errorf("policy rejected connection")
+		} else if commit != nil {
+			err = commit()
+		}
+		if err != nil {
 			a.mu.Unlock()
 			m.mu.RUnlock()
 			cancel()
-			return nil, fmt.Errorf("policy rejected connection")
+			return nil, err
 		}
 		a.sessions[s] = true
 		a.dirty = true
@@ -554,4 +571,8 @@ func (s *Session) Charge(size int, uplink bool) error {
 	}
 	return nil
 }
-func (m *PolicyManager) Stop() { m.once.Do(func() { close(m.stop) }); <-m.done }
+func (m *PolicyManager) Stop() error {
+	m.once.Do(func() { close(m.stop) })
+	<-m.done
+	return m.stopErr
+}

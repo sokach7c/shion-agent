@@ -17,6 +17,29 @@ import (
 
 const mihomo = "mihomo/1.19.24"
 
+func TestRedirectDoesNotForwardSubscriptionReferer(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Referer") != "" {
+			t.Error("redirect exposed subscription referer")
+		}
+		if request.URL.Path == "/next" {
+			http.Redirect(writer, request, "/final", http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(writer, "ok")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, target.URL+"/next?token=second", http.StatusFound)
+	}))
+	defer source.Close()
+	origin := strings.Replace(source.URL, "127.0.0.1", "localhost", 1)
+	result, err := loopback().Fetch(t.Context(), Request{URL: origin + "/secret?token=first", UserAgent: mihomo})
+	if err != nil || result.Status != http.StatusOK || decode(t, result) != "ok" {
+		t.Fatalf("redirect failed: %v, %s", err, result.ErrorCode)
+	}
+}
+
 // loopback lets tests reach httptest servers; production only dials public addresses.
 func loopback() *Fetcher {
 	f := New()

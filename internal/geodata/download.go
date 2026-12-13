@@ -76,6 +76,11 @@ func download(ctx context.Context, raw string, file *os.File, etag, modified str
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		req.Header.Del("Referer")
+		if req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host {
+			req.Header.Del("If-None-Match")
+			req.Header.Del("If-Modified-Since")
+		}
 		if len(via) > 3 {
 			return failure("redirect_limit")
 		}
@@ -114,7 +119,7 @@ func download(ctx context.Context, raw string, file *os.File, etag, modified str
 		}
 	}
 	if response.StatusCode == http.StatusNotModified {
-		if etag == "" && modified == "" {
+		if response.Request.Header.Get("If-None-Match") == "" && response.Request.Header.Get("If-Modified-Since") == "" {
 			return result, failure("invalid_data")
 		}
 		result.NotModified = true

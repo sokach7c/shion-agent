@@ -100,8 +100,14 @@ func TestDemandSelectsKindUpdatesAndStops(t *testing.T) {
 	}
 	m.SetRequired(map[string]bool{"geoip": true})
 	waitFor(t, func() bool { return callbacks.Load() == 1 })
+	if err := os.WriteFile(m.root+"/geoip.dat", []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	ageFiles(m)
 	waitFor(t, func() bool { return callbacks.Load() == 2 })
+	if data, err := os.ReadFile(m.root + "/geoip.dat"); err != nil || string(data) != string(testDAT) {
+		t.Fatal("same hash not repaired", err)
+	}
 	if ip.Load() != 2 || site.Load() != 0 {
 		t.Fatalf("ip=%d site=%d", ip.Load(), site.Load())
 	}
@@ -114,6 +120,28 @@ func TestDemandSelectsKindUpdatesAndStops(t *testing.T) {
 	}
 	if !m.Status().Files["geoip"].Ready {
 		t.Fatal("cache was removed")
+	}
+}
+
+func TestDownloadRedirectDropsPrivateHeaders(t *testing.T) {
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		for _, name := range []string{"Referer", "If-None-Match", "If-Modified-Since"} {
+			if req.Header.Get(name) != "" {
+				t.Errorf("leaked %s", name)
+			}
+		}
+		w.Write(testDAT)
+	}))
+	defer destination.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { http.Redirect(w, req, destination.URL, 302) }))
+	defer origin.Close()
+	file, err := os.CreateTemp(t.TempDir(), "geo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := download(t.Context(), origin.URL+"?secret=hidden", file, "version", http.TimeFormat); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -241,5 +269,71 @@ func TestOperationOnlyAllowsConfigureAndLogsManualFailure(t *testing.T) {
 	waitFor(t, func() bool { return m.Status().Files["geoip"].State == "error" })
 	if code := m.Status().Files["geoip"].Error; code != "http_status" {
 		t.Fatalf("unexpected error code: %s", code)
+	}
+}
+
+func TestCanonicalSourceAndCdnSwitchPreservesVerifiedCache(t *testing.T) {
+	direct := "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
+	proxied := "https://gh-proxy.org/" + direct
+	customPath := "https://cdn.example.com/gh/" + direct
+	otherRepo := "https://gh-proxy.org/https://github.com/Other/repo/releases/latest/download/geoip.dat"
+	nonGitHub := "https://cdn.example.com/https://example.org/geoip.dat"
+
+	if canonicalSource(proxied) != direct || canonicalSource(customPath) != direct {
+		t.Fatalf("failed to unwrap CDN prefix: %q / %q", canonicalSource(proxied), canonicalSource(customPath))
+	}
+	if sourceHash(direct) != sourceHash(proxied) || sourceHash(direct) != sourceHash(customPath) {
+		t.Fatal("CDN prefix should not change logical GitHub source hash")
+	}
+	if sourceHash(otherRepo) == sourceHash(direct) {
+		t.Fatal("different upstream GitHub repo must have distinct source hash")
+	}
+	if canonicalSource(nonGitHub) != nonGitHub {
+		t.Fatalf("non-GitHub URL should not be unwrapped: %q", canonicalSource(nonGitHub))
+	}
+
+	m := testManager(t)
+	dest := m.root + "/geoip.dat"
+	if err := os.WriteFile(dest, testDAT, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fileHash, err := digest(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.categories["geoip"] = map[string]bool{"CN": true}
+	m.files["geoip"] = FileState{
+		Ready:        true,
+		Matches:      true,
+		State:        "ready",
+		Hash:         fileHash,
+		Source:       sourceHash(direct),
+		FetchHash:    sha256Hex(direct),
+		Refresh:      "2",
+		Checked:      time.Now().UTC().Format(time.RFC3339Nano),
+		ETag:         `"direct-etag"`,
+		LastModified: http.TimeFormat,
+	}
+	m.mu.Unlock()
+
+	if err := m.Configure(Config{Protocol: 1, Revision: "1", GeoIP: direct, Auto: true, Hours: 24, Refresh: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Configure(Config{Protocol: 1, Revision: "2", GeoIP: proxied, Auto: true, Hours: 24, Refresh: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	status := m.Status().Files["geoip"]
+	if !status.Ready || !status.Matches || status.State != "ready" {
+		t.Fatalf("CDN switch invalidated valid local cache: %+v", status)
+	}
+	if err := m.Required(Requirements{"geoip": {"CN"}}); err != nil {
+		t.Fatalf("Required failed after CDN switch: %v", err)
+	}
+	m.mu.Lock()
+	internal := m.files["geoip"]
+	m.mu.Unlock()
+	if internal.ETag != "" || internal.LastModified != "" || internal.FetchHash != "" {
+		t.Fatalf("stale proxy validators were not cleared on CDN switch: %+v", internal)
 	}
 }

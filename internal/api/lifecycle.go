@@ -19,6 +19,7 @@ import (
 
 	"github.com/sokach7c/shion-agent/internal/httpapi"
 	"github.com/sokach7c/shion-agent/internal/logging"
+	"github.com/sokach7c/shion-agent/internal/maintenance"
 	"github.com/sokach7c/shion-agent/internal/runtimeassets"
 	"github.com/sokach7c/shion-agent/internal/selfupdate"
 	"github.com/sokach7c/shion-agent/internal/strictjson"
@@ -52,7 +53,7 @@ func (h *Handler) HandleAgentUpgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for index, address := range []string{update.DownloadURL, update.SignatureURL} {
-		if len(address) > 8192 {
+		if len(address) > 8192 || strings.ContainsAny(address, "\r\n\"\\") {
 			httpapi.Error(w, http.StatusBadRequest, "Valid download_url and signature_url required")
 			return
 		}
@@ -100,11 +101,16 @@ func (h *Handler) HandleAgentUpgrade(w http.ResponseWriter, r *http.Request) {
 	upgradeCtx, upgradeCancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer upgradeCancel()
 	cmdReq := r.Clone(upgradeCtx)
-	// URLs are positional arguments, never spliced into the shell source.
-	cmd := exec.CommandContext(upgradeCtx, "bash", "-c", runtimeassets.AgentUpgrade, "shion-agent-upgrade", update.DownloadURL, update.SignatureURL, selfBin, runtime.GOARCH, manifestFile.Name(), strconv.FormatInt(update.ExpiresAt, 10))
+	cmd := exec.Command("bash", "-c", runtimeassets.AgentUpgrade, "shion-agent-upgrade", selfBin, runtime.GOARCH, manifestFile.Name(), strconv.FormatInt(update.ExpiresAt, 10))
+	cmd.Stdin = strings.NewReader(update.DownloadURL + "\n" + update.SignatureURL + "\n")
 	cmd.Env = os.Environ()
 	success := sseStreamCmd(w, cmdReq, cmd, "upgrade", "Agent binary replaced; waiting for restart and the new version heartbeat")
 	if !success {
+		if token, err := selfupdate.Pending(selfBin); err == nil && token != "" {
+			if err := selfupdate.Finish(selfBin, token, true); err != nil {
+				slog.Error("Upgrade rollback failed", "cause", logging.Cause(err))
+			}
+		}
 		slog.Warn("Agent upgrade script failed; process retained", "event", "agent.upgrade", "operation_id", logging.Operation(r.Context()), "target_version", manifest.Version)
 		return
 	}
@@ -178,12 +184,11 @@ func sseStreamCmd(w http.ResponseWriter, r *http.Request, cmd *exec.Cmd, action,
 			}
 		}
 	}
-	cmd.WaitDelay = 2 * time.Second
 	started := time.Now()
 	defer func() {
 		slog.Debug("Maintenance command finished", "event", "agent.maintenance", "operation_id", logging.Operation(r.Context()), "action", action, "stage", phase.Load(), "reason", reason.Load(), "duration_ms", time.Since(started).Milliseconds(), "cancelled", r.Context().Err() != nil)
 	}()
-	runErr := cmd.Run()
+	runErr := maintenance.RunGroup(r.Context(), cmd)
 	finishProgress()
 	if err := runErr; err != nil {
 		slog.Error("Agent maintenance command failed", "event", "agent.maintenance", "operation_id", logging.Operation(r.Context()), "action", action, "stage", phase.Load(), "reason", reason.Load(), "cause", logging.Cause(err), "context_cause", logging.Cause(r.Context().Err()), "duration_ms", time.Since(started).Milliseconds())

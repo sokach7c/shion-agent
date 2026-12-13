@@ -59,11 +59,19 @@ func TestCausePreservesTypedDiagnostics(t *testing.T) {
 
 func TestTruncateResetsRotatingWriter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent.log")
+	if err := os.Chmod(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
 	writer, err := NewWriter(path, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
+	for name, mode := range map[string]os.FileMode{filepath.Dir(path): 0755, path: 0600} {
+		if info, err := os.Stat(name); err != nil || info.Mode().Perm() != mode {
+			t.Fatal(name, info, err)
+		}
+	}
 	_, _ = writer.Write([]byte("old record\n"))
 	if err := Truncate(context.Background(), path); err != nil {
 		t.Fatal(err)

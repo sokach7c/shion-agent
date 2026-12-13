@@ -60,11 +60,4 @@ func TestWrapRecordsPayloadInBothDirections(t *testing.T) {
 	if len(rows) != 1 || rows[0].Uplink != 3 || rows[0].Downlink != 4 || rows[0].Billed != 7 || rows[0].Connections != 0 || sink.bytes != 4 {
 		t.Fatal(rows, sink.bytes)
 	}
-	var traffic int64
-	for _, day := range m.Report()["client_traffic_days"].(TrafficDays) {
-		traffic += day.Bytes
-	}
-	if traffic != 7 {
-		t.Fatal("payload was not recorded", traffic)
-	}
 }

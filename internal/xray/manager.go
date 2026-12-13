@@ -100,6 +100,8 @@ type Manager struct {
 	method               string
 	fault                string
 	closing              bool
+	closeOnce            sync.Once
+	closeErr             error
 }
 
 // New creates a manager without GEO asset management.
@@ -330,7 +332,7 @@ func (m *Manager) Load() (resultErr error) {
 		_, _ = m.failure("start", configurationErrorCode(err, "startup_failed"), err)
 		return err
 	}
-	if m.state.ErrorStage == "start" {
+	if m.state.ErrorStage == "start" && s.Desired == s.Publication.Revision {
 		m.state.Error, m.state.ErrorStage, m.state.ErrorDetail = "", "", ""
 		if err := m.save(); err != nil {
 			return err
@@ -556,22 +558,20 @@ func (m *Manager) Control(ctx context.Context, action string) (result Status, re
 // Close preserves the explicit stopped flag for restoration after an Agent restart.
 // Close stops GEO management before the core; GEO installation takes the manager lock.
 func (m *Manager) Close() error {
-	if m.geodata != nil {
-		m.geodata.Stop()
-	}
-	m.mu.Lock()
-	if m.closing {
+	m.closeOnce.Do(func() {
+		if m.geodata != nil {
+			m.geodata.Stop()
+		}
+		m.mu.Lock()
+		m.closing = true
+		close(m.watchStop)
+		m.applied = ""
+		err := m.closeInstance()
 		m.mu.Unlock()
-		return nil
-	}
-	m.closing = true
-	close(m.watchStop)
-	m.applied = ""
-	err := m.closeInstance()
-	m.mu.Unlock()
-	<-m.watchDone
-	m.policies.Stop()
-	return err
+		<-m.watchDone
+		m.closeErr = errors.Join(err, m.policies.Stop())
+	})
+	return m.closeErr
 }
 
 func (m *Manager) save() error {

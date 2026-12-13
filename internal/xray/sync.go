@@ -3,12 +3,14 @@ package xray
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/sokach7c/shion-agent/internal/geodata"
 	"github.com/sokach7c/shion-agent/internal/logging"
+	"github.com/sokach7c/shion-agent/internal/maintenance"
 	"github.com/sokach7c/shion-agent/internal/strictjson"
 	"github.com/sokach7c/shion-agent/internal/xray/policy"
 )
@@ -89,7 +91,7 @@ type syncResponse struct {
 }
 
 func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
-	exchange, maintenance, diagnostics := deps.Exchange, deps.Maintenance, deps.Diagnostics
+	exchange, guard, diagnostics := deps.Exchange, deps.Maintenance, deps.Diagnostics
 	var lastCommandID string
 	var receipt *struct {
 		ID      string          `json:"id"`
@@ -131,7 +133,7 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 					}
 				}
 				if result.LedgerRecovery != nil {
-					if err := maintenance(func() error { return m.RecoverLedger(ctx, *result.LedgerRecovery) }); err != nil {
+					if err := guard(func() error { return m.RecoverLedger(ctx, *result.LedgerRecovery) }); err != nil {
 						logging.Failure("billing.recovery_request", "cause", logging.Cause(err))
 					} else {
 						logging.Recovered("billing.recovery_request")
@@ -144,12 +146,12 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 				}
 				if result.Authorization != nil {
 					stage := "maintenance_guard"
-					err := maintenance(func() error {
+					err := guard(func() error {
 						stage = "accept_authorization"
 						return m.AcceptAuthorization(ctx, *result.Authorization)
 					})
 					applyErr := err
-					if err != nil {
+					if errors.Is(err, maintenance.ErrBusy) {
 						grant, _ := json.Marshal(result.Authorization)
 						err = m.ConfirmManagedLease(grant)
 					}
@@ -178,7 +180,7 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 					if command.Action == "operation" && deps.Operation != nil {
 						output, err = deps.Operation(ctx, command.Payload)
 					} else {
-						err = maintenance(func() error {
+						err = guard(func() error {
 							if command.Action == "retire" {
 								state, err := m.RetirePublication(ctx, command.Revision)
 								if err == nil {
@@ -232,7 +234,7 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 				if err := m.requestGeodata(ctx, exchange); err != nil {
 					logging.Failure("geodata.config", "stage", "request", "cause", logging.Cause(err))
 				}
-				if err := maintenance(func() error { return m.processPublication(ctx) }); err != nil {
+				if err := guard(func() error { return m.processPublication(ctx) }); err != nil {
 					logging.Failure("xray.publication", "cause", logging.Cause(err))
 				} else {
 					logging.Recovered("xray.publication")

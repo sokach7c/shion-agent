@@ -6,8 +6,11 @@
 #       Cross-compile linux/amd64 and linux/arm64 and print SHA256 (no keys, no network).
 #   scripts/build.sh publish X.Y.Z [--output DIR]
 #       GitHub Actions only: build, sign, upload to S3/R2 and advance latest.json.
+#   scripts/build.sh publish-local X.Y.Z [--env-file FILE] [--force] [--output DIR]
+#       Local test S3 only: load env file (default scripts/.env if present), build, sign and upload.
+#       Refuses Cloudflare R2 endpoints. --force skips version increment and conditional PUT headers.
 #
-# publish reads its configuration from the environment (the Release workflow maps R2 settings):
+# publish / publish-local read configuration from the environment (publish-local also reads --env-file):
 #   AGENT_RELEASE_PRIVATE_KEY   Base64 Ed25519 key matching internal/selfupdate/public-key.txt
 #   S3_ENDPOINT S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY
 #   S3_REGION (auto) S3_PREFIX (agents) S3_ADDRESSING_STYLE (path|virtual, default path)
@@ -20,24 +23,48 @@ set +x
 set -euo pipefail
 umask 077
 
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # --------------------------------------------------------------- arguments --
 
 mode=${1:-}
+if [[ $mode == -h || $mode == --help ]]; then
+  usage
+  exit 0
+fi
 version=${2:-}
-[[ $mode == build || $mode == publish ]] || { usage >&2; exit 2; }
+[[ $mode == build || $mode == publish || $mode == publish-local ]] || { usage >&2; exit 2; }
 shift 2 || { usage >&2; exit 2; }
 export_dir=''
+env_file=''
+env_file_explicit=false
+force=false
 while (($# > 0)); do
   case "$1" in
     --output) (($# >= 2)) && [[ -n $2 ]] || fail '--output 缺少目录'; export_dir=$2; shift 2 ;;
+    --env-file)
+      [[ $mode == publish-local ]] || fail '--env-file 仅用于 publish-local'
+      (($# >= 2)) && [[ -n $2 ]] || fail '--env-file 缺少文件路径'
+      env_file=$2
+      env_file_explicit=true
+      shift 2
+      ;;
+    --force)
+      [[ $mode == publish-local ]] || fail '--force 仅用于 publish-local'
+      force=true
+      shift
+      ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
+
+is_publish=false
+if [[ $mode == publish || $mode == publish-local ]]; then
+  is_publish=true
+fi
 
 # Stable X.Y.Z with uint32 components, the contract shared with selfupdate.ParseVersion.
 validate_version() {
@@ -60,17 +87,78 @@ newer_than() {
 }
 validate_version "$version"
 
-if [[ -n $export_dir && -e $export_dir ]]; then
-  [[ -d $export_dir && ! -L $export_dir ]] || fail "--output 必须是目录：$export_dir"
-  [[ -z $(ls -A -- "$export_dir") ]] || fail "--output 目录必须为空：$export_dir"
+if [[ -n $export_dir ]]; then
+  [[ ! -L $export_dir ]] || fail "--output 不允许符号链接：$export_dir"
+  if [[ -d $export_dir ]]; then
+    export_dir=$(cd -- "$export_dir" && pwd -P)
+  else
+    parent=$(cd -- "$(dirname -- "$export_dir")" && pwd -P) || fail '--output 的父目录必须存在'
+    name=$(basename -- "$export_dir")
+    [[ $name != . && $name != .. ]] || fail '--output 目录无效'
+    export_dir=${parent%/}/$name
+  fi
+  [[ $export_dir != "$root" && $export_dir != "$root/"* ]] || fail '--output 必须位于仓库外'
+  if [[ -e $export_dir ]]; then
+    [[ -d $export_dir ]] || fail "--output 必须是目录：$export_dir"
+    contents=$(ls -A -- "$export_dir")
+    [[ -z $contents ]] || fail "--output 目录必须为空：$export_dir"
+  fi
 fi
 for module in xray-core xray-core/reality; do
   [[ -f $root/$module/go.mod ]] || fail "缺少子模块 ${module}，请执行 git submodule update --init --recursive"
 done
 command -v go >/dev/null 2>&1 || fail '缺少 go'
 
-if [[ $mode == publish ]]; then
-  [[ ${GITHUB_ACTIONS:-} == true ]] || fail 'publish 只在 GitHub Actions 的 Release 工作流中运行；本地请使用 build。'
+# Safely parse allowlisted KEY=VALUE pairs from a local env file without executing shell code.
+# Existing variables in the caller's environment take precedence over the file.
+load_env_file() {
+  local file=$1 lineno=0 line key val trimmed
+  [[ -f $file && -r $file ]] || fail "环境文件不存在或不可读取：$file"
+  while IFS= read -r line || [[ -n $line ]]; do
+    lineno=$((lineno + 1))
+    line=${line%$'\r'}
+    trimmed=${line#"${line%%[![:space:]]*}"}
+    [[ -n $trimmed && ${trimmed:0:1} != '#' ]] || continue
+    if [[ $trimmed == export[[:space:]]* ]]; then
+      trimmed=${trimmed#export}
+      trimmed=${trimmed#"${trimmed%%[![:space:]]*}"}
+    fi
+    [[ $trimmed == *=* ]] || fail "环境文件格式无效（第 ${lineno} 行）：$file"
+    key=${trimmed%%=*}
+    key=${key%"${key##*[![:space:]]}"}
+    val=${trimmed#*=}
+    val=${val#"${val%%[![:space:]]*}"}
+    val=${val%"${val##*[![:space:]]}"}
+    if [[ ${#val} -ge 2 ]]; then
+      if [[ ${val:0:1} == '"' && ${val:${#val}-1:1} == '"' ]]; then
+        val=${val:1:${#val}-2}
+      elif [[ ${val:0:1} == "'" && ${val:${#val}-1:1} == "'" ]]; then
+        val=${val:1:${#val}-2}
+      fi
+    fi
+    case "$key" in
+      AGENT_RELEASE_PRIVATE_KEY|AGENT_RELEASE_PUBLIC_KEY_FILE|S3_ENDPOINT|S3_REGION|S3_BUCKET|S3_PREFIX|S3_ADDRESSING_STYLE|S3_ACCESS_KEY_ID|S3_SECRET_ACCESS_KEY)
+        if [[ -z ${!key+x} ]]; then
+          printf -v "$key" '%s' "$val"
+        fi
+        ;;
+      *) ;;
+    esac
+  done < "$file"
+}
+
+if [[ $is_publish == true ]]; then
+  if [[ $mode == publish ]]; then
+    [[ ${GITHUB_ACTIONS:-} == true ]] || fail 'publish 只在 GitHub Actions 的 Release 工作流中运行；本地请使用 build 或 publish-local。'
+  else
+    [[ ${GITHUB_ACTIONS:-} != true ]] || fail 'publish-local 仅用于本地测试，CI 中请使用 publish。'
+    if [[ $env_file_explicit == true ]]; then
+      load_env_file "$env_file"
+    elif [[ -f $root/scripts/.env ]]; then
+      env_file=$root/scripts/.env
+      load_env_file "$env_file"
+    fi
+  fi
   command -v curl >/dev/null 2>&1 || fail '缺少 curl'
   curl -q --aws-sigv4 'aws:amz:auto:s3' --version >/dev/null 2>&1 || fail 'curl 需支持 --aws-sigv4（7.75.0 或更高）'
   for name in AGENT_RELEASE_PRIVATE_KEY S3_ENDPOINT S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
@@ -97,6 +185,22 @@ if [[ $mode == publish ]]; then
   [[ $prefix != *[[:cntrl:]]* ]] || fail 'S3_PREFIX 不能包含控制字符'
   endpoint=${S3_ENDPOINT%/}
   authority=${endpoint#*://}; authority=${authority%%/*}
+  if [[ $mode == publish-local ]]; then
+    if [[ $authority == \[* ]]; then
+      endpoint_host=${authority%%]*}]
+    else
+      endpoint_host=${authority%%:*}
+    fi
+    endpoint_host_lower=$(printf '%s' "$endpoint_host" | tr '[:upper:]' '[:lower:]')
+    while [[ $endpoint_host_lower == *. ]]; do endpoint_host_lower=${endpoint_host_lower%.}; done
+    case "$endpoint_host_lower" in
+      r2.cloudflarestorage.com|*.r2.cloudflarestorage.com)
+        fail "publish-local 禁止指向 Cloudflare R2（$endpoint）；正式发布请走 GitHub Release 工作流。"
+        ;;
+    esac
+    printf 'Local publish target: endpoint=%s bucket=%s prefix=%s style=%s force=%s%s\n' \
+      "$endpoint" "$S3_BUCKET" "${prefix:-<root>}" "$style" "$force" "${env_file:+ env=$env_file}"
+  fi
   if [[ $style == path ]]; then
     base_url=$endpoint/$S3_BUCKET
   else
@@ -185,27 +289,37 @@ s3_detail() {
 # ------------------------------------------------------------------- build --
 
 cd "$root"
-if [[ $mode == publish ]]; then
+if [[ $is_publish == true ]]; then
   without_credentials env GO111MODULE=off GOWORK=off go build -trimpath -o "$temporary/sign" "$root/tools/sign/main.go"
   sign() { AGENT_UPDATE_PRIVATE_KEY=$signing_key "$temporary/sign" "$@" >/dev/null; }
   verify_manifest() { "$temporary/sign" --verify-release "$1" --public-key-file "$public_key_file"; }
 
-  # Nothing is written before the remote state is known: a newer or equal release aborts here.
   latest_key=${key_prefix}latest.json
+  object_condition=(--header 'If-None-Match: *')
   condition=(--header 'If-None-Match: *')
-  status=$(s3 GET "$latest_key" "$temporary/latest.json" '' --range 0-32768) || fail "无法读取 latest.json，拒绝发布$(s3_detail)"
-  case "$status" in
-    200|206)
-      previous=$(verify_manifest "$temporary/latest.json") || fail '现有 latest.json 验签失败，拒绝覆盖'
-      validate_version "$previous"
-      newer_than "$version" "$previous" || fail "新版本 $version 必须高于已发布的 ${previous}，禁止重复发布或降级"
-      etag=$(awk 'tolower($1) == "etag:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }' "$temporary/headers")
-      [[ $etag =~ ^(W/)?\"[^\"[:cntrl:]]+\"$ ]] || fail 'S3 未返回有效 ETag，不能安全更新 latest.json'
-      condition=(--header "If-Match: $etag")
-      ;;
-    404) ;; # First publication: the final If-None-Match PUT still requires an empty key.
-    *) fail "读取 latest.json 返回 HTTP ${status}；不会把权限或服务错误当成首次发布$(s3_detail)" ;;
-  esac
+  force_hint=''
+  if [[ $mode == publish-local && $force == false ]]; then
+    force_hint='（本地测试如需覆盖同版本或兼容不支持条件写头的 S3，可加 --force）'
+  fi
+  if [[ $force == true ]]; then
+    object_condition=()
+    condition=()
+  else
+    # Nothing is written before the remote state is known: a newer or equal release aborts here.
+    status=$(s3 GET "$latest_key" "$temporary/latest.json" '' --range 0-32768) || fail "无法读取 latest.json，拒绝发布$(s3_detail)"
+    case "$status" in
+      200|206)
+        previous=$(verify_manifest "$temporary/latest.json") || fail '现有 latest.json 验签失败，拒绝覆盖'
+        validate_version "$previous"
+        newer_than "$version" "$previous" || fail "新版本 $version 必须高于已发布的 ${previous}，禁止重复发布或降级${force_hint:-}"
+        etag=$(awk 'tolower($1) == "etag:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }' "$temporary/headers")
+        [[ $etag =~ ^(W/)?\"[^\"[:cntrl:]]+\"$ ]] || fail 'S3 未返回有效 ETag，不能安全更新 latest.json'
+        condition=(--header "If-Match: $etag")
+        ;;
+      404) ;; # First publication: the final If-None-Match PUT still requires an empty key.
+      *) fail "读取 latest.json 返回 HTTP ${status}；不会把权限或服务错误当成首次发布$(s3_detail)" ;;
+    esac
+  fi
 fi
 
 files_json=''
@@ -221,7 +335,7 @@ for arch in amd64 arm64; do
   digest=$(sha256 "$artifacts/$name")
   printf '%s  %s\n' "$digest" "$name" >> "$artifacts/SHA256SUMS"
   files_json+=${files_json:+,}$(printf '"%s":{"key":"releases/%s/%s","sha256":"%s","size":%s}' "$arch" "$version" "$name" "$digest" "$size")
-  if [[ $mode == publish ]]; then sign "$artifacts/$name"; fi
+  if [[ $is_publish == true ]]; then sign "$artifacts/$name"; fi
 done
 cat "$artifacts/SHA256SUMS"
 
@@ -245,14 +359,15 @@ for arch in amd64 arm64; do
   for name in "shion-agent-linux-$arch-$version" "shion-agent-linux-$arch-$version.sig"; do
     status=$(s3 PUT "${key_prefix}releases/$version/$name" "$temporary/put-result" "$artifacts/$name" \
       --header 'Content-Type: application/octet-stream' --header 'Cache-Control: private, max-age=31536000, immutable' \
-      --header 'If-None-Match: *') || fail "上传结果未知，请核对 S3；不会自动覆盖或清理$(s3_detail)"
-    [[ $status == 200 ]] || fail "上传 $name 返回 HTTP ${status}（同版本对象已存在或无写权限）；部分对象可能已上传"
+      ${object_condition[@]+"${object_condition[@]}"}) || fail "上传结果未知，请核对 S3；不会自动覆盖或清理$(s3_detail)"
+    [[ $status == 200 ]] || fail "上传 $name 返回 HTTP ${status}（同版本对象已存在或无写权限）；部分对象可能已上传${force_hint:-}"
   done
   printf 'Uploaded linux/%s %s\n' "$arch" "$version"
 done
 status=$(s3 PUT "$latest_key" "$temporary/put-result" "$artifacts/latest.json" \
-  --header 'Content-Type: application/json' --header 'Cache-Control: no-cache, max-age=0' "${condition[@]}") ||
+  --header 'Content-Type: application/json' --header 'Cache-Control: no-cache, max-age=0' \
+  ${condition[@]+"${condition[@]}"}) ||
   fail "latest.json 更新结果未知，请先核对 S3；不会强制覆盖$(s3_detail)"
-[[ $status == 200 ]] || fail "latest.json 更新返回 HTTP ${status}（并发发布或条件写入不受支持）；不会强制覆盖"
+[[ $status == 200 ]] || fail "latest.json 更新返回 HTTP ${status}（并发发布或条件写入不受支持）；不会强制覆盖${force_hint:-}"
 printf 'Published %s; latest.json updated. Existing nodes are not upgraded automatically.\n' "$version"
 export_artifacts

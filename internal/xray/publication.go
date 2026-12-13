@@ -91,20 +91,16 @@ func requirements(config string) (geodata.Requirements, error) {
 		return nil, fmt.Errorf("invalid configuration")
 	}
 	found := map[string]map[string]bool{}
-	var visit func(any)
-	visit = func(value any) {
-		switch value := value.(type) {
-		case map[string]any:
-			for key, child := range value {
-				visit(key)
-				visit(child)
+	visit := func(value any) {
+		values, _ := value.([]any)
+		if scalar, ok := value.(string); ok {
+			for _, part := range strings.Split(scalar, ",") {
+				values = append(values, part)
 			}
-		case []any:
-			for _, child := range value {
-				visit(child)
-			}
-		case string:
-			token := strings.TrimLeft(value, "!")
+		}
+		for _, item := range values {
+			text, _ := item.(string)
+			token := strings.TrimLeft(text, "!")
 			for _, kind := range []string{"geoip", "geosite"} {
 				for _, prefix := range []string{kind + ":", "ext:" + kind + ".dat:", "ext-ip:" + kind + ".dat:", "ext-domain:" + kind + ".dat:", "ext-site:" + kind + ".dat:"} {
 					if tail, ok := strings.CutPrefix(token, prefix); ok {
@@ -121,8 +117,26 @@ func requirements(config string) (geodata.Requirements, error) {
 			}
 		}
 	}
-	visit(document["routing"])
-	visit(document["dns"])
+	routing, _ := document["routing"].(map[string]any)
+	rules, _ := routing["rules"].([]any)
+	for _, raw := range rules {
+		rule, _ := raw.(map[string]any)
+		for _, key := range []string{"domain", "domains", "ip", "source", "sourceIP", "localIP"} {
+			visit(rule[key])
+		}
+	}
+	dns, _ := document["dns"].(map[string]any)
+	hosts, _ := dns["hosts"].(map[string]any)
+	for host := range hosts {
+		visit([]any{host})
+	}
+	servers, _ := dns["servers"].([]any)
+	for _, raw := range servers {
+		server, _ := raw.(map[string]any)
+		for _, key := range []string{"domains", "expectedIPs", "expectIPs", "unexpectedIPs"} {
+			visit(server[key])
+		}
+	}
 	result := geodata.Requirements{}
 	for kind, codes := range found {
 		for code := range codes {

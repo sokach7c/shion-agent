@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
@@ -87,7 +88,7 @@ func (m singleOutbound) GetHandler(string) outbound.Handler  { return nil }
 func managedPolicies(t *testing.T) (*limiter.PolicyManager, limiter.Policy) {
 	t.Helper()
 	pm := limiter.New(filepath.Join(t.TempDir(), "usage.db"))
-	t.Cleanup(pm.Stop)
+	t.Cleanup(func() { pm.Stop() })
 	now := time.Now().UTC()
 	p := limiter.Policy{UserID: "1", UserUUID: "alice", InboundID: "2", Tag: "managed-in", Email: "shion:alice", CredentialVersion: 1, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000, BillingFactor: 1, Direction: "total", ResetDay: 1, ResetSequence: "0"}
 	if err := pm.ApplyAuthorization([]limiter.Policy{p}, []limiter.InboundGuard{{Tag: p.Tag}}); err != nil {
@@ -100,6 +101,37 @@ func managedPolicies(t *testing.T) (*limiter.PolicyManager, limiter.Policy) {
 func dispatchContext(tag, email string) context.Context {
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag, User: &protocol.MemoryUser{Email: email}})
 	return session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
+}
+
+type forbiddenRouter struct {
+	routing.Router
+	t *testing.T
+}
+
+func (r forbiddenRouter) PickRoute(routing.Context) (routing.Route, error) {
+	r.t.Fatal("filtered transport peer reached routing")
+	return nil, nil
+}
+
+func TestInboundFilterRejectsTransportPeerBeforeRouting(t *testing.T) {
+	pm, p := managedPolicies(t)
+	guard := limiter.InboundGuard{Tag: p.Tag, Route: true, IPFilter: limiter.SourceFilter{Mode: "allow", Entries: []string{"192.0.2.0/24"}}}
+	if err := pm.ApplyAuthorization([]limiter.Policy{p}, []limiter.InboundGuard{guard}); err != nil {
+		t.Fatal(err)
+	}
+	d := Dispatcher{Policies: pm, router: forbiddenRouter{t: t}}
+	for _, email := range []string{p.Email, limiter.RouteIdentity} {
+		ctx := dispatchContext(p.Tag, email)
+		inbound := session.InboundFromContext(ctx)
+		inbound.Conn = peerConn{remote: &stdnet.TCPAddr{IP: stdnet.ParseIP("198.51.100.1"), Port: 4433}}
+		inbound.Source = net.TCPDestination(net.ParseAddress("192.0.2.1"), 4433)
+		reader, _ := pipe.New()
+		downlink, writer := pipe.New()
+		d.routedDispatch(ctx, &transport.Link{Reader: reader, Writer: writer}, net.TCPDestination(net.LocalHostIP, 80))
+		if _, err := downlink.ReadMultiBufferTimeout(200 * time.Millisecond); err == nil || err == buf.ErrReadTimeout {
+			t.Fatalf("filtered session left open for %s: %v", email, err)
+		}
+	}
 }
 
 func TestRoutedDispatchDropsUnauthorizedSessions(t *testing.T) {

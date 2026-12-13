@@ -7,11 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/sokach7c/shion-agent/internal/config"
+	"github.com/sokach7c/shion-agent/internal/fsutil"
 	"github.com/sokach7c/shion-agent/internal/httpapi"
 	"github.com/sokach7c/shion-agent/internal/logging"
 	"github.com/sokach7c/shion-agent/internal/securechan"
@@ -59,8 +62,16 @@ func (h *Handler) HandleAgentMasterURL(w http.ResponseWriter, r *http.Request) {
 			httpapi.JSON(w, 409, map[string]string{"code": "migration_conflict", "error": "Migration ID conflict"})
 			return
 		}
+		if !h.gate.RestartPending() && h.config.MigrationID != input.ID {
+			if err := fsutil.SyncDirectory(filepath.Dir(h.configPath)); err != nil {
+				httpapi.JSON(w, 409, map[string]string{"code": "config_sync_failed", "error": "Configuration sync failed"})
+				return
+			}
+			h.gate.RequestRestart()
+			h.restartAgent()
+		}
 		h.HandleMasterStatus(w, r)
-		return // A lost reply never causes a second restart.
+		return
 	}
 	if h.gate.RestartPending() || config.URLDigest(stored.MasterURL) != input.Expected {
 		httpapi.JSON(w, 409, map[string]string{"code": "restart_pending", "error": "Configuration changed or restart pending"})
@@ -103,6 +114,10 @@ func (h *Handler) HandleAgentMasterURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = config.ChangeMasterURL(h.configPath, target, input.ID, input.Expected); err != nil {
+		if errors.Is(err, fsutil.ErrReplaced) {
+			httpapi.JSON(w, 409, map[string]string{"code": "config_sync_failed", "error": "Configuration replaced; retry to confirm persistence"})
+			return
+		}
 		slog.Warn("Controller migration failed", "event", "agent.migration", "migration_id", input.ID, "stage", "persist_config", "cause", logging.Cause(err))
 		httpapi.JSON(w, 409, map[string]string{"code": "config_write_failed", "error": "Configuration write failed or changed"})
 		return

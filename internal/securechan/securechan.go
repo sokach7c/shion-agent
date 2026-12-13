@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	EnvelopeVersion = 0x01
-	envelopeHeader  = 1 + 8 // version(1) + seq(8)
-	gcmTagSize      = 16
-	nonceSize       = 12
-	windowSize      = 64
+	EnvelopeVersion  = 0x01
+	envelopeHeader   = 1 + 8 // version(1) + seq(8)
+	gcmTagSize       = 16
+	EnvelopeOverhead = envelopeHeader + gcmTagSize
+	nonceSize        = 12
+	windowSize       = 64
 )
 
 func ParsePublicKey(b64 string) (ed25519.PublicKey, error) {
@@ -85,6 +86,17 @@ func HandshakeMessage(channel string, agentPub, masterPub []byte) []byte {
 	message = append(message, "shion-kx-v2\n"+channel+"\n"...)
 	message = append(message, agentPub...)
 	return append(message, masterPub...)
+}
+
+func PushIdentity(instance, machine string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(instance+"\n"+machine)))
+}
+
+func PushAAD(route, identity string, request []byte) []byte {
+	if request == nil {
+		return []byte("push-req-v2\nPOST\n" + route + "\n" + identity)
+	}
+	return append([]byte("push-resp-v2\nPOST\n"+route+"\n"+identity), request[:envelopeHeader]...)
 }
 
 // PullProof returns HMAC-SHA256(token, label || parts...). Parts are fixed-size keys.

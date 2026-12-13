@@ -3,13 +3,32 @@ package probe
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestLocalDialFailureAndStaleConfig(t *testing.T) {
+	for cause, want := range map[error]string{syscall.EMFILE: "socket_failed", syscall.ENOBUFS: "socket_failed", syscall.EPERM: "permission_denied", context.Canceled: "round_timeout", syscall.ETIMEDOUT: ""} {
+		if got := tcpFailure(&net.OpError{Op: "dial", Err: cause}); got != want {
+			t.Fatal(cause, got)
+		}
+	}
+	manager := testManager(t)
+	if err := manager.ApplyConfig(testConfig()); err != nil {
+		t.Fatal(err)
+	}
+	register(t, manager)
+	manager.HandleResult(encode(t, resultFor(t, messageFor(t, manager, "applied"), "config_stale")))
+	if manager.State()["revision"] != "" || manager.State()["registered"] != false || len(manager.Pending(false)) != 0 {
+		t.Fatal(manager.State())
+	}
+}
 
 func testConfig() Config {
 	return Config{

@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sokach7c/shion-agent/internal/systeminfo"
@@ -25,6 +27,19 @@ func sortedKeys[T any](values map[string]T) []string {
 	sort.Strings(keys)
 	return keys
 }
+func tcpFailure(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "round_timeout"
+	case errors.Is(err, syscall.EPERM), errors.Is(err, syscall.EACCES):
+		return "permission_denied"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT), errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+		return ""
+	default:
+		return "socket_failed"
+	}
+}
+
 func probeTargets(parent context.Context, targets []Target) Snapshot {
 	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
 	defer cancel()
@@ -93,8 +108,10 @@ func probeTarget(ctx context.Context, target Target) map[string][]Point {
 			if e == nil {
 				success = true
 				_ = conn.Close()
-			} else if op, ok := e.(*net.OpError); ok && op.Op != "dial" {
-				code = "socket_failed"
+			} else if ctx.Err() != nil {
+				code = "round_timeout"
+			} else {
+				code = tcpFailure(e)
 			}
 		}
 		done()

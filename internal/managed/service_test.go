@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,6 +120,65 @@ func TestWARPOperationsAndLiveReceipts(t *testing.T) {
 	}
 }
 
+func TestFakeSiteDispatchReadsAppliedOperationAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeJSON(filepath.Join(dir, "fake-sites.json"), []string{"42"}); err != nil {
+		t.Fatal(err)
+	}
+	state := fakeState{OperationID: "7", Address: "127.0.0.1", Port: 20667}
+	if err := writeJSON(filepath.Join(dir, "fake-sites", "42", "fake-site.json"), state); err != nil {
+		t.Fatal(err)
+	}
+	service := New(dir, Deps{})
+	if err := service.OpenFakeSite("http://controller"); err != nil {
+		t.Fatal(err)
+	}
+	defer service.FakeSite.Close()
+	service.jobs["fake_site:6:42"] = &job{result: json.RawMessage(`{"status":"confirmed","operation_id":"6"}`)}
+	raw := json.RawMessage(`{"kind":"fake_site","payload":{"action":"receipt","instance_id":"42","id":"6"}}`)
+	result, err := service.Dispatch(context.Background(), raw)
+	if err != nil || !strings.Contains(string(result), `"operation_id":"7"`) || !strings.Contains(string(result), `"status":"unknown"`) {
+		t.Fatalf("stale receipt %s %v", result, err)
+	}
+}
+
+func TestFakeSiteWatermarkAndRetryableDownloadSurviveRestart(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) { response.WriteHeader(503) }))
+	defer server.Close()
+	dir := t.TempDir()
+	service := New(dir, Deps{})
+	if err := service.OpenFakeSite(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	request := fakeRequest{Action: "remove", InstanceID: "12", ID: "10"}
+	if result, err := service.FakeSite.operation(t.Context(), request); err != nil || result["status"] != "confirmed" {
+		t.Fatal(result, err)
+	}
+	service.FakeSite.Close()
+	if err := service.OpenFakeSite(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	defer service.FakeSite.Close()
+	for _, item := range []struct{ id, action, status string }{{"9", "stop", "failed"}, {"10", "stop", "failed"}, {"10", "remove", "confirmed"}} {
+		request.ID, request.Action, request.URL = item.id, item.action, server.URL+"?renewed"
+		if result, err := service.FakeSite.operation(t.Context(), request); err != nil || result["status"] != item.status {
+			t.Fatal(result, err)
+		}
+	}
+	request.ID, request.Action, request.Address, request.Port, request.Digest, request.Size = "11", "deploy", "127.0.0.1", 1234, strings.Repeat("0", 64), 1
+	for _, action := range []string{"deploy", "receipt"} {
+		request.Action = action
+		if result, err := service.FakeSite.operation(t.Context(), request); err != nil || result["status"] != "failed" || result["error_code"] != "website_download_failed" {
+			t.Fatal(result, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := io.Copy(io.Discard, archiveReader{ctx, strings.NewReader("payload")}); err != context.Canceled {
+		t.Fatal(err)
+	}
+}
+
 func TestFakeSiteReceiptDoesNotFenceLaterOperations(t *testing.T) {
 	dir := t.TempDir()
 	s := New(dir, Deps{})
@@ -128,7 +188,7 @@ func TestFakeSiteReceiptDoesNotFenceLaterOperations(t *testing.T) {
 	defer s.FakeSite.Close()
 	q := fakeRequest{InstanceID: "42", ID: "1", Action: "receipt"}
 	result, err := s.FakeSite.operation(context.Background(), q)
-	if err != nil || result["status"] != "confirmed" {
+	if err != nil || result["status"] != "unknown" {
 		t.Fatal(result, err)
 	}
 	if len(s.FakeSite.sites) != 0 {
@@ -147,6 +207,14 @@ func TestFakeSiteReceiptDoesNotFenceLaterOperations(t *testing.T) {
 		if err != nil || result["status"] != "confirmed" {
 			t.Fatal(result, err)
 		}
+	}
+	if result["operation_id"] != "1" || result["enabled"] != false || result["running"] != false {
+		t.Fatal(result)
+	}
+	q.Action, q.ID = "receipt", "2"
+	result, err = s.FakeSite.operation(context.Background(), q)
+	if err != nil || result["status"] != "unknown" || result["operation_id"] != "1" {
+		t.Fatal(result, err)
 	}
 	q.Action = "remove"
 	result, err = s.FakeSite.operation(context.Background(), q)

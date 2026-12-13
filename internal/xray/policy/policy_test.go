@@ -15,7 +15,11 @@ func testPolicy() Policy {
 func testManager(t *testing.T) *PolicyManager {
 	t.Helper()
 	m := New(filepath.Join(t.TempDir(), "usage.db"))
-	t.Cleanup(m.Stop)
+	m.traffic.mu.Lock()
+	m.traffic.read = func() (map[string][2]uint64, error) { return map[string][2]uint64{"test": {}}, nil }
+	m.traffic.mu.Unlock()
+	m.traffic.sample(time.Now())
+	t.Cleanup(func() { m.Stop() })
 	if !m.Healthy() {
 		t.Fatal("ledger initialization failed", m.HealthReason())
 	}
@@ -318,6 +322,10 @@ func TestSourceAdmissionDoesNotHoldPolicyOrAccountLocks(t *testing.T) {
 	if err := <-done; err == nil {
 		t.Fatal("revoked admission passed revision recheck")
 	}
+	result, err := m.SourceBindings(ctx, SourceRequest{Action: "list", UserID: p.UserID, InboundID: p.InboundID})
+	if err != nil || result["count"] != 0 {
+		t.Fatal("rejected source persisted", result, err)
+	}
 }
 
 func TestClientLimitClosesExistingSessions(t *testing.T) {
@@ -328,7 +336,7 @@ func TestClientLimitClosesExistingSessions(t *testing.T) {
 			authorize(t, m, p)
 			m.SetClientTraffic(ClientTrafficPolicy{Limit: 10, Percent: 100, ResetDay: 1})
 			session := openSession(t, m, p)
-			m.traffic.record(11)
+			addTraffic(m, 6, 5)
 			if trigger == "charge" {
 				if err := session.Charge(1, true); err == nil {
 					t.Fatal("over-limit traffic admitted")

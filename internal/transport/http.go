@@ -66,10 +66,15 @@ func (c *Client) exchangeHTTP(ctx context.Context, address string, payload []byt
 	var private, public []byte
 	var err error
 	body := payload
+	identity := securechan.PushIdentity(c.instanceID, c.machineID)
+	_, route, _ := strings.Cut(address, "/api/v1/remote/")
 	if session == nil {
 		private, public, err = securechan.GenerateEphemeral()
 	} else {
-		body, err = session.Encrypt(payload)
+		body, err = session.EncryptWithAAD(payload, securechan.PushAAD(route, identity, nil))
+	}
+	if len(body) > MaxMessageSize {
+		return nil, nil, false, fmt.Errorf("encrypted frame exceeds size limit")
 	}
 	if err != nil {
 		return nil, nil, false, err
@@ -80,14 +85,17 @@ func (c *Client) exchangeHTTP(ctx context.Context, address string, payload []byt
 		return nil, nil, false, err
 	}
 	req.Header.Set("User-Agent", version.UserAgent)
-	req.Header.Set("Authorization", securechan.HTTPProof(c.config.Token, "shion-http-push-v1", public))
+	binding := public
 	if session == nil {
+		binding = append(public, identity...)
+		req.Header.Set("X-Push-Identity", identity)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Key-Exchange", base64.StdEncoding.EncodeToString(public))
 	} else {
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("X-Encrypted", "1")
 	}
+	req.Header.Set("Authorization", securechan.HTTPProof(c.config.Token, "shion-http-push-v1", binding))
 	client := c.httpClient
 	if strings.HasSuffix(address, "/api/v1/remote/probe/report") {
 		if _, ok := ctx.Deadline(); !ok {
@@ -138,14 +146,14 @@ func (c *Client) exchangeHTTP(ctx context.Context, address string, payload []byt
 		if len(parts) != 2 || signature == "" {
 			return nil, nil, true, fmt.Errorf("missing handshake response")
 		}
-		negotiated, err = c.deriveSession(securechan.HandshakeHTTPPush, private, public, parts[0], signature)
+		negotiated, err = c.deriveSession(securechan.HandshakeHTTPPush+"\n"+identity, private, public, parts[0], signature)
 		return data, negotiated, err != nil, err
 	}
 	stage = "decrypt_response"
 	if resp.Header.Get("X-Encrypted") != "1" {
 		return nil, nil, true, fmt.Errorf("unencrypted heartbeat response")
 	}
-	data, err = session.Decrypt(data)
+	data, err = session.DecryptWithAAD(data, securechan.PushAAD(route, identity, body))
 	return data, nil, err != nil, err
 }
 

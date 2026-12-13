@@ -51,12 +51,15 @@ func newUpgradeScriptEnv(t *testing.T, systemctlScript string, withSystemdDir bo
 set -euo pipefail
 out=""
 url=""
+[[ $1 == -q && $2 == -K && $3 == - && $* != *example.invalid* ]] || exit 1
+IFS= read -r url
+url=${url#*\"}
+url=${url%\"}
+shift 3
 while (($# > 0)); do
   case "$1" in
     -o) out=$2; shift 2 ;;
-    --) shift; url=$1; shift ;;
-    -*) shift ;;
-    *) url=$1; shift ;;
+    *) shift ;;
   esac
 done
 case "$url" in
@@ -72,6 +75,11 @@ esac
 set -euo pipefail
 if [[ ${1:-} == "__verify-release" ]]; then
   cp -- "$2" "$6"
+  exit 0
+fi
+if [[ ${1:-} == "__install-release" ]]; then
+  cp -- "$0" "$0.previous"
+  mv -- "$2" "$0"
   exit 0
 fi
 echo old-agent-0.0.1
@@ -100,14 +108,13 @@ func runUpgradeScript(t *testing.T, env upgradeScriptEnv, extraPath string, expi
 
 	cmd := exec.Command(
 		"bash", "-c", runtimeassets.AgentUpgrade, "shion-agent-upgrade",
-		"https://example.invalid/shion-agent-linux-amd64-0.0.2",
-		"https://example.invalid/shion-agent-linux-amd64-0.0.2.sig",
 		env.selfBin,
 		"amd64",
 		env.manifestPath,
 		strconv.FormatInt(expiresAt, 10),
 		"3",
 	)
+	cmd.Stdin = strings.NewReader("https://example.invalid/shion-agent-linux-amd64-0.0.2\nhttps://example.invalid/shion-agent-linux-amd64-0.0.2.sig\n")
 	pathEnv := env.binDir + ":" + os.Getenv("PATH")
 	if extraPath != "" {
 		pathEnv = extraPath

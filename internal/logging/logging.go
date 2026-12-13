@@ -128,9 +128,6 @@ func NewWriter(path string, console bool) (*Writer, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(filepath.Dir(path), 0700); err != nil {
-		return nil, err
-	}
 	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
 		return nil, os.ErrPermission
 	}

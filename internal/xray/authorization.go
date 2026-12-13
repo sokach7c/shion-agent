@@ -22,6 +22,7 @@ import (
 // Authorization is one policy revision with overlays for the controller target
 // and the Agent's confirmed cache/runtime. Every overlay uses current grants.
 type Authorization struct {
+	LedgerAck        string                         `json:"ledger_ack,omitempty"`
 	ClientTraffic    *limiter.ClientTrafficPolicy   `json:"client_traffic,omitempty"`
 	LedgerGeneration string                         `json:"ledger_generation,omitempty"`
 	LedgerRecoveryID string                         `json:"ledger_recovery_id,omitempty"`
@@ -53,12 +54,13 @@ func (a *Authorization) entriesFor(revision string) ([]AuthorizedInbound, bool) 
 }
 
 type AuthorizedInbound struct {
-	Key         string            `json:"key"`
-	Tag         string            `json:"tag"`
-	Protocol    string            `json:"protocol"`
-	Clients     []json.RawMessage `json:"clients"`
-	Policies    []limiter.Policy  `json:"policies"`
-	RouteClient json.RawMessage   `json:"route_client,omitempty"`
+	IPFilter    limiter.SourceFilter `json:"ip_filter,omitempty"`
+	Key         string               `json:"key"`
+	Tag         string               `json:"tag"`
+	Protocol    string               `json:"protocol"`
+	Clients     []json.RawMessage    `json:"clients"`
+	Policies    []limiter.Policy     `json:"policies"`
+	RouteClient json.RawMessage      `json:"route_client,omitempty"`
 }
 
 // Internal routing credentials never enter Clients/Policies or the user ledger.
@@ -114,6 +116,7 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 	if err = json.Unmarshal(raw, &document); err != nil {
 		return nil, nil, nil, err
 	}
+	delete(document, "env")
 	var inbounds []map[string]json.RawMessage
 	if len(document["inbounds"]) > 0 {
 		if err = json.Unmarshal(document["inbounds"], &inbounds); err != nil {
@@ -168,7 +171,7 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 			}
 		}
 		if guarded {
-			guards = append(guards, limiter.InboundGuard{Tag: tag, Route: route})
+			guards = append(guards, limiter.InboundGuard{Tag: tag, Route: route, IPFilter: entry.IPFilter})
 		}
 		var method string
 		if protocol == "shadowsocks" {
@@ -249,6 +252,9 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 	if err = limiter.ValidatePolicies(policies); err != nil {
 		return nil, nil, nil, err
 	}
+	if err = limiter.ValidateInboundGuards(guards); err != nil {
+		return nil, nil, nil, err
+	}
 	document["inbounds"], err = json.Marshal(inbounds)
 	if err != nil {
 		return nil, nil, nil, err
@@ -289,9 +295,14 @@ func (m *Manager) stageAuthorization(a Authorization) error {
 	if len(a.Configurations) > 3 {
 		return fmt.Errorf("invalid authorization")
 	}
-	for base := range a.Configurations {
+	for base, entries := range a.Configurations {
 		if _, err := revision(base); err != nil {
 			return err
+		}
+		for _, entry := range entries {
+			if _, err := limiter.ValidateSourceFilter(entry.IPFilter); err != nil {
+				return err
+			}
 		}
 	}
 	var entries []AuthorizedInbound
@@ -316,7 +327,7 @@ func (m *Manager) stageAuthorization(a Authorization) error {
 		}
 		policies = append(policies, entry.Policies...)
 		if guardedProtocol(entry.Protocol) {
-			guards = append(guards, limiter.InboundGuard{Tag: entry.Tag, Route: route})
+			guards = append(guards, limiter.InboundGuard{Tag: entry.Tag, Route: route, IPFilter: entry.IPFilter})
 		}
 	}
 	if a.ClientTraffic != nil {
@@ -398,6 +409,10 @@ func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) erro
 	if !m.policies.Healthy() {
 		return fmt.Errorf("ledger not healthy")
 	}
+	if a.LedgerAck != "" {
+		m.policies.Acknowledge(a.LedgerGeneration, a.LedgerAck)
+		a.LedgerAck = ""
+	}
 	unchanged := m.state.Authorization != nil && m.state.Authorization.Revision == a.Revision
 	wasOffline := m.offline
 	if unchanged {
@@ -464,7 +479,7 @@ func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) erro
 	m.runtimeConfig = cfg
 	m.applied = m.state.Publication.Revision
 	m.fault = ""
-	if m.state.ErrorStage == "authorization" || m.state.ErrorStage == "rollback" {
+	if m.state.ErrorStage == "authorization" || m.state.ErrorStage == "rollback" || m.state.ErrorStage == "start" && m.state.Desired == m.applied {
 		m.state.Error, m.state.ErrorStage, m.state.ErrorDetail = "", "", ""
 		if err := m.save(); err != nil {
 			return err
@@ -510,6 +525,9 @@ func (m *Manager) RecoverLedger(ctx context.Context, recovery limiter.Recovery) 
 	}
 	if err := m.policies.Recover(recovery); err != nil {
 		return err
+	}
+	if !m.policies.MatchesLedger(recovery.Generation, recovery.ID) {
+		return nil
 	}
 	m.state.Stopped = m.state.Stopped || m.policies.RecoveredStopped()
 	slog.Info("Controller usage baseline persisted; awaiting authorization confirmation", "event", "billing.recovery", "recovery_id", recovery.ID, "records", len(recovery.Records))
@@ -578,8 +596,9 @@ func (m *Manager) ConfirmManagedLease(raw json.RawMessage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	previous, _ := json.Marshal(m.state.Authorization)
+	a.LedgerAck = ""
 	candidate, _ := json.Marshal(a)
-	if m.closing || m.offline || m.state.Authorization == nil || !m.policies.Healthy() || !bytes.Equal(previous, candidate) {
+	if m.closing || m.offline || m.instance == nil || m.state.Publication == nil || m.applied != m.state.Publication.Revision || m.authorizationApplied != a.Revision || !m.policies.Healthy() || !bytes.Equal(previous, candidate) {
 		return fmt.Errorf("authorization changed during maintenance")
 	}
 	if a.OfflineTolerance < 60 || a.OfflineTolerance > 604800 {

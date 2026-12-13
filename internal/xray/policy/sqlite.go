@@ -20,7 +20,7 @@ import (
 )
 
 const ledgerApplicationID = 0x43414c55
-const ledgerVersion = 1
+const LedgerVersion = 2
 const sourceSchema = `CREATE TABLE source_ips (
  user_id TEXT NOT NULL, inbound_id TEXT NOT NULL, address TEXT NOT NULL,
  binding TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
@@ -47,15 +47,16 @@ CREATE TABLE usage_accounts (
  reset_sequence TEXT NOT NULL,
  connections INTEGER NOT NULL CHECK (connections >= 0),
  state TEXT NOT NULL CHECK (state IN ('active', 'pending', 'expired', 'exhausted', 'revoked')),
+ archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
  PRIMARY KEY (user_uuid, inbound_id)
 ) STRICT;` + sourceSchema
 
 const upsertUsage = `INSERT INTO usage_accounts
- (user_uuid,inbound_id,uplink,downlink,billed_bytes,remainder,period_start,next_reset,reset_sequence,connections,state)
- VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_uuid,inbound_id) DO UPDATE SET
+ (user_uuid,inbound_id,uplink,downlink,billed_bytes,remainder,period_start,next_reset,reset_sequence,connections,state,archived)
+ VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_uuid,inbound_id) DO UPDATE SET
  uplink=excluded.uplink,downlink=excluded.downlink,billed_bytes=excluded.billed_bytes,
  remainder=excluded.remainder,period_start=excluded.period_start,next_reset=excluded.next_reset,
- reset_sequence=excluded.reset_sequence,connections=excluded.connections,state=excluded.state`
+ reset_sequence=excluded.reset_sequence,connections=excluded.connections,state=excluded.state,archived=excluded.archived`
 
 type ledgerStore struct {
 	db   *sql.DB
@@ -135,7 +136,7 @@ func openLedger(path string) (_ *ledgerStore, result batch, restored bool, resul
 			return nil, result, false, logging.Stage("read_schema", err)
 		}
 	}
-	initialized := appID == ledgerApplicationID && version == ledgerVersion && tables == 3
+	initialized := appID == ledgerApplicationID && (version == 1 || version == LedgerVersion) && tables == 3
 	if !initialized && (appID != 0 || version != 0 || tables != 0) {
 		return nil, result, false, fmt.Errorf("unsupported ledger schema")
 	}
@@ -154,6 +155,11 @@ func openLedger(path string) (_ *ledgerStore, result batch, restored bool, resul
 		return nil, result, false, fmt.Errorf("ledger WAL unavailable")
 	}
 	if initialized {
+		if version == 1 {
+			if _, err = store.db.ExecContext(ctx, `BEGIN IMMEDIATE; ALTER TABLE usage_accounts ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)); PRAGMA user_version=2; COMMIT;`); err != nil {
+				return nil, result, false, logging.Stage("upgrade_ledger", err)
+			}
+		}
 		result, err = store.load(ctx)
 		// An empty freshly created database is not proof that a cached grant
 		// ever had a matching ledger, even after a crash and restart.
@@ -218,10 +224,26 @@ func (s *ledgerStore) load(ctx context.Context) (batch, error) {
 	if err != nil {
 		return b, err
 	}
-	if json.Unmarshal([]byte(traffic), &b.Traffic) != nil || b.Traffic == nil || !b.Traffic.valid() {
+	var days map[int64]map[string]string
+	if json.Unmarshal([]byte(traffic), &days) != nil || days == nil {
 		return b, fmt.Errorf("invalid client traffic ledger")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT user_uuid,inbound_id,uplink,downlink,billed_bytes,remainder,period_start,next_reset,reset_sequence,connections,state FROM usage_accounts`)
+	migrated := false
+	for _, day := range days {
+		if old, ok := day["bytes"]; ok && len(day) == 1 {
+			delete(day, "bytes")
+			day["rx"], day["tx"], day["legacy"] = "0", "0", old
+			migrated = true
+		}
+		if day["rx"] == "" || day["tx"] == "" || len(day) != 2 && (len(day) != 3 || day["legacy"] == "") {
+			return b, fmt.Errorf("invalid client traffic fields")
+		}
+	}
+	encoded, err := json.Marshal(days)
+	if err != nil || json.Unmarshal(encoded, &b.Traffic) != nil || !b.Traffic.valid() {
+		return b, fmt.Errorf("invalid client traffic ledger")
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT user_uuid,inbound_id,uplink,downlink,billed_bytes,remainder,period_start,next_reset,reset_sequence,connections,state,archived FROM usage_accounts`)
 	if err != nil {
 		return b, err
 	}
@@ -229,7 +251,7 @@ func (s *ledgerStore) load(ctx context.Context) (batch, error) {
 	for rows.Next() {
 		var u Usage
 		var period, next string
-		if err = rows.Scan(&u.UserUUID, &u.InboundID, &u.Uplink, &u.Downlink, &u.Billed, &u.Remainder, &period, &next, &u.ResetSequence, &u.Connections, &u.State); err != nil {
+		if err = rows.Scan(&u.UserUUID, &u.InboundID, &u.Uplink, &u.Downlink, &u.Billed, &u.Remainder, &period, &next, &u.ResetSequence, &u.Connections, &u.State, &u.archived); err != nil {
 			return b, err
 		}
 		if u.PeriodStart, err = time.Parse(time.RFC3339Nano, period); err != nil {
@@ -243,6 +265,10 @@ func (s *ledgerStore) load(ctx context.Context) (batch, error) {
 	if err = rows.Err(); err != nil {
 		return b, err
 	}
+	if migrated {
+		b.Sequence++
+		return b, s.commit(b, b.Sequence-1)
+	}
 	return b, validBatch(b)
 }
 
@@ -253,7 +279,7 @@ func writeAccounts(ctx context.Context, tx *sql.Tx, b batch) error {
 	}
 	defer stmt.Close()
 	for _, u := range b.Records {
-		if _, err = stmt.ExecContext(ctx, u.UserUUID, u.InboundID, u.Uplink, u.Downlink, u.Billed, u.Remainder, u.PeriodStart.UTC().Format(time.RFC3339Nano), u.NextReset.UTC().Format(time.RFC3339Nano), u.ResetSequence, u.Connections, u.State); err != nil {
+		if _, err = stmt.ExecContext(ctx, u.UserUUID, u.InboundID, u.Uplink, u.Downlink, u.Billed, u.Remainder, u.PeriodStart.UTC().Format(time.RFC3339Nano), u.NextReset.UTC().Format(time.RFC3339Nano), u.ResetSequence, u.Connections, u.State, u.archived); err != nil {
 			return err
 		}
 	}
@@ -272,7 +298,7 @@ func (s *ledgerStore) initialize(ctx context.Context, b batch) error {
 	if _, err = tx.ExecContext(ctx, ledgerSchema); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=%d", ledgerApplicationID, ledgerVersion)); err != nil {
+	if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=%d", ledgerApplicationID, LedgerVersion)); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO ledger_meta(singleton,generation,sequence,recovery_id,recovery_digest,recovered_stopped) VALUES (1,?,?,?,?,?)`, b.Generation, int64(b.Sequence), b.RecoveryID, b.RecoveryDigest, b.RecoveredStopped); err != nil {

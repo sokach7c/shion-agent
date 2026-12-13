@@ -26,7 +26,7 @@ func isFailureReceipt(raw json.RawMessage) bool {
 	var body struct {
 		Status string `json:"status"`
 	}
-	return json.Unmarshal(raw, &body) == nil && (body.Status == "failed" || body.Status == "unknown" || body.Status == "preparing")
+	return json.Unmarshal(raw, &body) == nil && (body.Status == "failed" || body.Status == "unknown")
 }
 
 // Dispatch acknowledges long operations quickly; durable receipts remain authoritative.
@@ -51,7 +51,7 @@ func (s *Service) Dispatch(ctx context.Context, raw json.RawMessage) (json.RawMe
 		}
 		s.jobsMu.Unlock()
 		if result != nil {
-			if op.liveReceipt && !isFailureReceipt(result) {
+			if (op.liveReceipt || op.kind == "fake_site" && op.mutating) && !isFailureReceipt(result) {
 				return s.execute(ctx, op)
 			}
 			return result, nil

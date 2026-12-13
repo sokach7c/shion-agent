@@ -197,4 +197,17 @@ func TestPullRouteBindingReplayAndRenewalGrace(t *testing.T) {
 	if code := send(second, "GET", path, "GET", path); code != 200 {
 		t.Fatal("new session invalid", code)
 	}
+	now = now.Add(time.Hour)
+	third, code := handshake(now)
+	if code != 200 || send(second, "GET", path, "GET", path) == 200 {
+		t.Fatal("expired session revived")
+	}
+	now = now.Add(time.Hour - time.Second)
+	if _, code := handshake(now); code != 200 {
+		t.Fatal(code)
+	}
+	now = now.Add(2 * time.Second)
+	if send(third, "GET", path, "GET", path) == 200 {
+		t.Fatal("grace exceeded original expiry")
+	}
 }

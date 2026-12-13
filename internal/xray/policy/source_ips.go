@@ -2,10 +2,12 @@ package policy
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/netip"
 	"regexp"
 	"slices"
+	"strings"
 
 	coregeo "github.com/xtls/xray-core/common/geodata"
 )
@@ -54,9 +56,8 @@ type SourceFilter struct {
 	Entries []string `json:"entries"`
 }
 
-func (p Policy) sourcePrefixes() ([]netip.Prefix, error) {
-	f := p.IPFilter
-	if p.IPLimit < 0 || p.IPLimit > 1000000 || len(f.Entries) > 256 || !slices.Contains([]string{"", "off", "allow", "deny"}, f.Mode) || f.Mode == "allow" && len(f.Entries) == 0 || (f.Mode == "off" || f.Mode == "") && len(f.Entries) > 0 {
+func ValidateSourceFilter(f SourceFilter) ([]netip.Prefix, error) {
+	if len(f.Entries) > 256 || !slices.Contains([]string{"", "off", "allow", "deny"}, f.Mode) || f.Mode == "allow" && len(f.Entries) == 0 || (f.Mode == "off" || f.Mode == "") && len(f.Entries) > 0 {
 		return nil, fmt.Errorf("invalid source IP policy")
 	}
 	prefixes := make([]netip.Prefix, 0, len(f.Entries))
@@ -73,34 +74,45 @@ func (p Policy) sourcePrefixes() ([]netip.Prefix, error) {
 	return prefixes, nil
 }
 
-func (a *account) checkSource(source string) error {
-	p := a.policy
-	mode := p.IPFilter.Mode
-	if p.IPLimit == 0 && (mode == "" || mode == "off") {
-		return nil
-	}
-	addr, err := netip.ParseAddr(source)
-	if err != nil {
-		return fmt.Errorf("source IP unavailable")
-	}
-	addr = addr.Unmap()
-	if mode == "allow" || mode == "deny" {
-		match := slices.ContainsFunc(a.prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(addr) })
-		for _, category := range a.geoCategories {
-			if category.matcher == nil {
-				return fmt.Errorf("source GeoIP unavailable")
-			}
-			match = match || category.matcher.Match(addr.AsSlice())
-		}
-		if (mode == "allow") != match {
-			return fmt.Errorf("source IP filtered")
+func ValidateInboundGuards(guards []InboundGuard) error {
+	for _, guard := range guards {
+		if _, err := ValidateSourceFilter(guard.IPFilter); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (m *PolicyManager) admitSource(ctx context.Context, p Policy, source string) error {
-	if p.IPLimit == 0 {
+type compiledSourceFilter struct {
+	mode          string
+	prefixes      []netip.Prefix
+	geoCategories []*sourceCategory
+}
+
+// ApplyAuthorization validates both sets of filters before changing live state.
+func (m *PolicyManager) compileSourceFilter(f SourceFilter, categories map[string]*sourceCategory) compiledSourceFilter {
+	prefixes, _ := ValidateSourceFilter(f)
+	compiled := compiledSourceFilter{mode: f.Mode, prefixes: prefixes}
+	for _, token := range f.Entries {
+		if !strings.HasPrefix(token, "geoip:") {
+			continue
+		}
+		category := categories[token]
+		if category == nil {
+			category = m.sourceCategories[token]
+			if category == nil {
+				category = &sourceCategory{token: token}
+				category.load()
+			}
+			categories[token] = category
+		}
+		compiled.geoCategories = append(compiled.geoCategories, category)
+	}
+	return compiled
+}
+
+func (f compiledSourceFilter) check(source string) error {
+	if f.mode == "" || f.mode == "off" {
 		return nil
 	}
 	addr, err := netip.ParseAddr(source)
@@ -108,20 +120,31 @@ func (m *PolicyManager) admitSource(ctx context.Context, p Policy, source string
 		return fmt.Errorf("source IP unavailable")
 	}
 	addr = addr.Unmap()
-	if m.store == nil {
-		return fmt.Errorf("source IP store unavailable")
+	match := slices.ContainsFunc(f.prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(addr) })
+	for _, category := range f.geoCategories {
+		if category.matcher == nil {
+			return fmt.Errorf("source GeoIP unavailable")
+		}
+		match = match || category.matcher.Match(addr.AsSlice())
 	}
-	tx, err := m.store.db.BeginTx(ctx, nil)
+	if (f.mode == "allow") != match {
+		return fmt.Errorf("source IP filtered")
+	}
+	return nil
+}
+
+func admitSource(ctx context.Context, tx *sql.Tx, p Policy, source string) error {
+	addr, err := netip.ParseAddr(source)
 	if err != nil {
-		return err
+		return fmt.Errorf("source IP unavailable")
 	}
-	defer tx.Rollback()
+	addr = addr.Unmap()
 	var allowed int
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM source_ips WHERE user_id=? AND inbound_id=? AND address=?)`, p.UserID, p.InboundID, addr.String()).Scan(&allowed); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM source_ips WHERE user_id=? AND inbound_id=? AND address=?)`, p.UserID, p.InboundID, addr.String()).Scan(&allowed); err != nil {
 		return err
 	}
 	if allowed == 1 {
-		return tx.Commit()
+		return nil
 	}
 	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO source_ips(user_id,inbound_id,address)
  SELECT ?,?,? WHERE (SELECT count(*) FROM source_ips WHERE user_id=? AND inbound_id=?) < ?`, p.UserID, p.InboundID, addr.String(), p.UserID, p.InboundID, p.IPLimit)
@@ -135,7 +158,7 @@ func (m *PolicyManager) admitSource(ctx context.Context, p Policy, source string
 	if n == 0 {
 		return fmt.Errorf("source IP limit reached")
 	}
-	return tx.Commit()
+	return nil
 }
 
 type SourceRequest struct {
@@ -147,8 +170,6 @@ type SourceRequest struct {
 }
 
 func (m *PolicyManager) SourceBindings(ctx context.Context, q SourceRequest) (map[string]any, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	if !m.Healthy() || m.store == nil {
 		return nil, fmt.Errorf("ledger unavailable")
 	}
@@ -183,11 +204,16 @@ func (m *PolicyManager) SourceBindings(ctx context.Context, q SourceRequest) (ma
 		items = append(items, map[string]string{"address": address, "binding": binding})
 	}
 	result := map[string]any{"status": "confirmed", "items": items, "count": count, "more": more}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	for _, a := range m.lookup {
 		if a.policy.UserID == q.UserID && a.policy.InboundID == q.InboundID && !m.LeaseExpired() {
 			result["ip_limit"] = a.policy.IPLimit
 			result["ip_filter"] = a.policy.IPFilter
-			for _, category := range a.geoCategories {
+			for _, category := range a.filter.geoCategories {
 				if category.matcher == nil {
 					result["missing_geoip"] = category.token
 					break

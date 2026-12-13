@@ -93,9 +93,11 @@ func (m *FakeSites) operation(ctx context.Context, q fakeRequest) (map[string]an
 	f := m.sites[q.InstanceID]
 	if f == nil {
 		switch q.Action {
-		case "status", "receipt", "remove":
+		case "receipt":
+			return map[string]any{"status": "unknown", "instance_id": q.InstanceID}, nil
+		case "status":
 			return map[string]any{"status": "confirmed", "running": false, "removed": true, "instance_id": q.InstanceID}, nil
-		case "deploy":
+		case "deploy", "remove":
 		default:
 			return nil, fmt.Errorf("website instance missing")
 		}

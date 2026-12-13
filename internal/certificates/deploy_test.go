@@ -42,6 +42,50 @@ func deployment(t *testing.T) (*Service, Request, string) {
 	q := Request{ID: "1", Certificate: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), Key: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private})), CertificatePath: filepath.Join(dir, "tls", "cert.pem"), KeyPath: filepath.Join(dir, "tls", "key.pem")}
 	return New(filepath.Join(dir, "receipts"), Options{AllowedDirs: []string{dir}, CommandsEnabled: true}), q, dir
 }
+func TestRollbackUsesBoundDirectoryAfterPathSwap(t *testing.T) {
+	service, request, dir := deployment(t)
+	outside := t.TempDir()
+	request.Reload = true
+	parent := filepath.Dir(request.CertificatePath)
+	calls := 0
+	result, err := service.Deploy(t.Context(), request, func() (bool, error) {
+		calls++
+		if calls != 1 {
+			return true, nil
+		}
+		if err := os.Rename(parent, filepath.Join(dir, "bound")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, parent); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(request.KeyPath, []byte("unchanged"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return true, errors.New("reload failed")
+	})
+	if err == nil || result.FileStatus != "rolled_back" {
+		t.Fatal(result, err)
+	}
+	if data, err := os.ReadFile(request.KeyPath); err != nil || string(data) != "unchanged" {
+		t.Fatal("rollback followed replaced parent", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bound", "key.pem")); !os.IsNotExist(err) {
+		t.Fatal("original file not rolled back", err)
+	}
+}
+
+func TestPublicChainRejectsOtherPEM(t *testing.T) {
+	service, request, _ := deployment(t)
+	request.Certificate += request.Key
+	if _, err := service.Deploy(t.Context(), request, nil); err == nil {
+		t.Fatal("published extra PEM")
+	}
+	if _, err := os.Stat(request.CertificatePath); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
 func TestDeployIsDurableAndCommandsDoNotReplay(t *testing.T) {
 	s, q, dir := deployment(t)
 	counter := filepath.Join(dir, "executions")
@@ -146,6 +190,16 @@ func TestRecoverInterruptedDeploymentRestoresPair(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(q.CertificatePath, []byte("interrupted write"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	restricted := New(s.dir, Options{AllowedDirs: []string{t.TempDir()}})
+	if !errors.Is(restricted.Recover(), ErrPathNotAllowed) {
+		t.Fatal("recovered outside whitelist")
+	}
+	if data, err := os.ReadFile(q.CertificatePath); err != nil || string(data) != "interrupted write" {
+		t.Fatal("unauthorized restore", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.dir, "transaction.json")); err != nil {
 		t.Fatal(err)
 	}
 	if err := New(s.dir, s.opts).Recover(); err != nil {

@@ -9,9 +9,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -24,6 +26,7 @@ import (
 	"github.com/sokach7c/shion-agent/internal/managed"
 	"github.com/sokach7c/shion-agent/internal/probe"
 	"github.com/sokach7c/shion-agent/internal/securechan"
+	"github.com/sokach7c/shion-agent/internal/selfupdate"
 	"github.com/sokach7c/shion-agent/internal/systeminfo"
 	"github.com/sokach7c/shion-agent/internal/transport"
 	"github.com/sokach7c/shion-agent/internal/version"
@@ -33,6 +36,18 @@ import (
 
 // DefaultShutdownTimeout bounds the graceful stop of the management listener.
 const DefaultShutdownTimeout = 10 * time.Second
+
+const upgradeEnv = "SHION_UPGRADE_ATTEMPT"
+
+var errShutdown = errors.New("critical shutdown failure")
+
+func rollbackUpgrade(binary, token string) error {
+	if err := selfupdate.Finish(binary, token, true); err != nil {
+		return fmt.Errorf("rollback upgrade: %w", err)
+	}
+	os.Unsetenv(upgradeEnv)
+	return syscall.Exec(binary, os.Args, os.Environ())
+}
 
 func setupMemoryLimit(memLimitMB int64) {
 	if debug.SetMemoryLimit(-1) != math.MaxInt64 {
@@ -50,21 +65,51 @@ func setupMemoryLimit(memLimitMB int64) {
 func runAgent(cfg *config.Config, cfgFile string, memLimitMB int64) error {
 	// Capture executable path before any in-place upgrade unlinks the running inode on Linux.
 	executable, execErr := os.Executable()
-	var restart atomic.Bool
-	err := serveAgent(cfg, cfgFile, memLimitMB, &restart)
-	if restart.Load() {
-		// serveAgent has returned through every cleanup, including the billing ledger.
-		if execErr != nil {
-			executable, execErr = os.Executable()
-		}
-		if execErr == nil {
-			executable = strings.TrimSuffix(executable, " (deleted)")
-			execErr = syscall.Exec(executable, os.Args, os.Environ())
-		}
-		fmt.Fprintln(os.Stderr, "Agent restart failed:", logging.Redact(execErr.Error()))
-		os.Exit(1)
+	if execErr != nil {
+		return execErr
 	}
-	return err
+	token, err := selfupdate.Pending(executable)
+	if err != nil {
+		return err
+	}
+	if token != "" && token != os.Getenv(upgradeEnv) {
+		return rollbackUpgrade(executable, token)
+	}
+	var restart atomic.Bool
+	err = serveAgent(cfg, cfgFile, memLimitMB, &restart)
+	if errors.Is(err, errShutdown) && os.Getenv(upgradeEnv) != "" {
+		os.Unsetenv(upgradeEnv)
+		return errors.Join(err, selfupdate.Finish(executable, token, true))
+	}
+	if !restart.Load() {
+		return err
+	}
+	executable = strings.TrimSuffix(executable, " (deleted)")
+	token, pendingErr := selfupdate.Pending(executable)
+	if pendingErr != nil {
+		return errors.Join(err, pendingErr)
+	}
+	if err != nil {
+		if token != "" {
+			err = errors.Join(err, selfupdate.Finish(executable, token, true))
+		}
+		return fmt.Errorf("restart aborted after shutdown failure: %w", err)
+	}
+	if token == "" {
+		return syscall.Exec(executable, os.Args, os.Environ())
+	}
+	return execUpgrade(executable, token)
+}
+
+func execUpgrade(executable, token string) error {
+	watcher := exec.Command(executable+".previous", "__watch-upgrade", token, strconv.Itoa(os.Getpid()))
+	if err := watcher.Start(); err != nil {
+		return errors.Join(err, selfupdate.Finish(executable, token, true))
+	}
+	go watcher.Wait()
+	execErr := syscall.Exec(executable, os.Args, append(os.Environ(), upgradeEnv+"="+token))
+	fmt.Fprintln(os.Stderr, "Upgrade exec failed; restoring previous binary:", logging.Redact(execErr.Error()))
+	return errors.Join(execErr, rollbackUpgrade(executable, token))
 }
 
 func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *atomic.Bool) (resultErr error) {
@@ -122,13 +167,17 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 			return true, err
 		},
 	})
+	var startupErr error
 	if err := managedService.Certificates.Recover(); err != nil {
+		startupErr = err
 		slog.Error("Certificate recovery required; management remains available", "event", "certificate.recovery", "cause", logging.Cause(err))
 	}
 	if err := managedService.OpenFakeSite(cfg.MasterURL); err != nil {
+		startupErr = errors.Join(startupErr, err)
 		slog.Error("Fake site startup unavailable", "event", "fake_site.startup", "cause", logging.Cause(err))
 	}
 	if err := xrayManager.Load(); err != nil {
+		startupErr = errors.Join(startupErr, err)
 		slog.Error("Snapshot or runtime unavailable; management remains available", "event", "xray.startup", "cause", logging.Cause(err))
 	}
 	probeManager := probe.New(ctx, xrayManager)
@@ -171,7 +220,7 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 			if err := server.Shutdown(shutdownCtx); err != nil {
 				slog.Error("Agent transport shutdown failed", "event", "agent.shutdown", "cause", logging.Cause(err))
 				_ = server.Close()
-				resultErr = errors.Join(resultErr, err)
+				resultErr = errors.Join(resultErr, errShutdown, err)
 			}
 			stop()
 		}
@@ -189,7 +238,7 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 		cancelManaged()
 		if err := xrayManager.Close(); err != nil {
 			slog.Error("Core shutdown did not complete cleanly", "event", "xray.shutdown", "cause", logging.Cause(err))
-			resultErr = errors.Join(resultErr, err)
+			resultErr = errors.Join(resultErr, errShutdown, err)
 		}
 		managedService.FakeSite.Close()
 	}()
@@ -207,6 +256,19 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 	if err != nil {
 		slog.Error("Agent listener initialization failed", "event", "agent.start_failed", "stage", "listen", "port", cfg.ListenPort, "cause", logging.Cause(err))
 		return fmt.Errorf("Agent listener initialization failed")
+	}
+	if token := os.Getenv(upgradeEnv); token != "" {
+		binary, err := os.Executable()
+		if err == nil && startupErr == nil && xrayManager.AuthorizationReport()["storage_error"] == false {
+			err = selfupdate.Finish(binary, token, false)
+		} else {
+			err = errors.Join(err, startupErr, errors.New("upgrade startup health check failed"))
+		}
+		if err != nil {
+			listener.Close()
+			return err
+		}
+		os.Unsetenv(upgradeEnv)
 	}
 	ports = newListenGate(server, listener)
 	client.Start(ctx)

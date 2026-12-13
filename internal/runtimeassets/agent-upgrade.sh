@@ -2,13 +2,13 @@
 set -euo pipefail
 umask 077
 
-download_url=${1:?Update binary download URL required}
-signature_url=${2:?Update signature download URL required}
-self_bin=${3:?Current Agent binary path required}
-arch=${4:?Agent architecture required}
-manifest=${5:?Signed release manifest required}
-expires_at=${6:?Download expiry required}
-progress_fd=${7:-}
+IFS= read -r download_url
+IFS= read -r signature_url
+self_bin=${1:?Current Agent binary path required}
+arch=${2:?Agent architecture required}
+manifest=${3:?Signed release manifest required}
+expires_at=${4:?Download expiry required}
+progress_fd=${5:-}
 
 emit() {
   if [[ -n $progress_fd ]]; then
@@ -94,28 +94,26 @@ echo "Downloading the signed release selected by the controller..."
 progress download_binary
 binary_redirects="=http,https"
 [[ "$download_url" != https://* ]] || binary_redirects="=https"
-if ! curl -fsSL \
+if ! printf 'url = "%s"\n' "$download_url" | curl -q -K - -fsSL \
   --proto '=http,https' \
   --proto-redir "$binary_redirects" \
   --connect-timeout 15 \
   --max-time 180 \
   --max-filesize 268435456 \
-  -o "$work/downloaded-agent" \
-  -- "$download_url"; then
+  -o "$work/downloaded-agent"; then
   fail download_binary_failed "Failed to download Agent release binary."
 fi
 
 progress download_signature
 signature_redirects="=http,https"
 [[ "$signature_url" != https://* ]] || signature_redirects="=https"
-if ! curl -fsSL \
+if ! printf 'url = "%s"\n' "$signature_url" | curl -q -K - -fsSL \
   --proto '=http,https' \
   --proto-redir "$signature_redirects" \
   --connect-timeout 15 \
   --max-time 30 \
   --max-filesize 64 \
-  -o "$work/agent.sig" \
-  -- "$signature_url"; then
+  -o "$work/agent.sig"; then
   fail download_signature_failed "Failed to download Agent release signature."
 fi
 
@@ -139,7 +137,7 @@ if ! cp -- "$work/agent" "$staged_binary" || ! chmod 755 "$staged_binary"; then
 fi
 
 progress replace_binary
-if ! mv -f -- "$staged_binary" "$self_bin"; then
+if ! "$self_bin" __install-release "$staged_binary"; then
   fail replace_binary_failed "Cannot replace Agent binary."
 fi
 staged_binary=''

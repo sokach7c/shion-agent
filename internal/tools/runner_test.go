@@ -18,6 +18,45 @@ func digest(script string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func TestInspectSharesCapacityAndDrainsBeforeShutdown(t *testing.T) {
+	gate := &maintenance.Gate{}
+	runner := New(Options{StateDir: t.TempDir(), Gate: gate, Enabled: true})
+	request := Request{ToolID: "inspect", Script: "sleep 15", SHA256: digest("sleep 15")}
+	finished := make(chan Response, maxConcurrentRuns)
+	for range maxConcurrentRuns {
+		go func() { result, _ := runner.Inspect(t.Context(), request); finished <- result }()
+	}
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		runner.mu.Lock()
+		full := len(runner.active) == maxConcurrentRuns
+		runner.mu.Unlock()
+		if full {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("inspect not counted")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := runner.Inspect(t.Context(), request); !errors.Is(err, ErrBusy) {
+		t.Fatal(err)
+	}
+	runner.Wait()
+	for range maxConcurrentRuns {
+		if result := <-finished; result.Status != "cancelled" {
+			t.Fatal(result)
+		}
+	}
+	if _, err := runner.Inspect(t.Context(), request); !errors.Is(err, ErrBusy) {
+		t.Fatal(err)
+	}
+	gate.RequestRestart()
+	other := New(Options{StateDir: t.TempDir(), Gate: gate, Enabled: true})
+	if _, err := other.Inspect(t.Context(), request); !errors.Is(err, ErrBusy) {
+		t.Fatal(err)
+	}
+}
+
 func TestInspectResultFileAndValidation(t *testing.T) {
 	r := New(Options{StateDir: t.TempDir(), Enabled: true})
 	script := `echo "checking"

@@ -37,7 +37,6 @@ const (
 	DefaultInspectTime = 15
 	maxRetainedRuns    = 32
 	maxConcurrentRuns  = 4
-	gracefulKillDelay  = 3 * time.Second
 )
 
 var (
@@ -101,7 +100,7 @@ type Runner struct {
 	closing bool
 	runs    map[string]*execution
 	order   []string
-	active  int
+	active  map[*execution]bool
 	wg      sync.WaitGroup
 }
 
@@ -137,6 +136,7 @@ func New(opts Options) *Runner {
 		stateDir: opts.StateDir,
 		enabled:  opts.Enabled,
 		runs:     make(map[string]*execution),
+		active:   make(map[*execution]bool),
 	}
 }
 
@@ -170,8 +170,47 @@ func (r *Runner) Inspect(ctx context.Context, req Request) (Response, error) {
 		status:  "running",
 		done:    make(chan struct{}),
 	}
+	r.mu.Lock()
+	release, err := r.admitLocked(execRecord, req.Exclusive)
+	r.mu.Unlock()
+	if err != nil {
+		return Response{}, err
+	}
+	defer release()
+	stop := context.AfterFunc(r.root, execRecord.requestCancel)
+	defer stop()
 	r.execute(ctx, execRecord, shell, req.Script, req.Env, timeout)
 	return execRecord.snapshot(0), nil
+}
+
+func (r *Runner) admitLocked(record *execution, exclusive bool) (func(), error) {
+	if r.closing || r.root.Err() != nil || len(r.active) >= maxConcurrentRuns {
+		return nil, ErrBusy
+	}
+	var unlock func()
+	if r.gate != nil {
+		if exclusive {
+			var err error
+			unlock, err = r.gate.Acquire()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrBusy, err)
+			}
+		} else if r.gate.RestartPending() {
+			return nil, fmt.Errorf("%w: %v", ErrBusy, maintenance.ErrRestartPending)
+		}
+	}
+	r.active[record] = true
+	r.wg.Add(1)
+	return func() {
+		if unlock != nil {
+			unlock()
+		}
+		r.mu.Lock()
+		delete(r.active, record)
+		r.pruneLocked()
+		r.mu.Unlock()
+		r.wg.Done()
+	}, nil
 }
 
 func (r *Runner) Start(req Request) (Response, error) {
@@ -196,28 +235,6 @@ func (r *Runner) Start(req Request) (Response, error) {
 		r.mu.Unlock()
 		return existing.snapshot(req.LogOffset), nil
 	}
-	if r.closing || r.root.Err() != nil {
-		r.mu.Unlock()
-		return Response{}, fmt.Errorf("%w: agent shutting down", ErrBusy)
-	}
-	if r.active >= maxConcurrentRuns {
-		r.mu.Unlock()
-		return Response{}, fmt.Errorf("%w: too many running tools", ErrBusy)
-	}
-	var release func()
-	if r.gate != nil {
-		if req.Exclusive {
-			release, err = r.gate.Acquire()
-			if err != nil {
-				r.mu.Unlock()
-				return Response{}, fmt.Errorf("%w: %v", ErrBusy, err)
-			}
-		} else if r.gate.RestartPending() {
-			r.mu.Unlock()
-			return Response{}, fmt.Errorf("%w: %v", ErrBusy, maintenance.ErrRestartPending)
-		}
-	}
-
 	execRecord := &execution{
 		id:      req.ID,
 		toolID:  req.ToolID,
@@ -226,24 +243,18 @@ func (r *Runner) Start(req Request) (Response, error) {
 		status:  "running",
 		done:    make(chan struct{}),
 	}
+	release, err := r.admitLocked(execRecord, req.Exclusive)
+	if err != nil {
+		r.mu.Unlock()
+		return Response{}, err
+	}
 	r.runs[req.ID] = execRecord
 	r.order = append(r.order, req.ID)
-	r.active++
 	r.pruneLocked()
-	r.wg.Add(1)
 	r.mu.Unlock()
 
 	go func() {
-		defer r.wg.Done()
-		if release != nil {
-			defer release()
-		}
-		defer func() {
-			r.mu.Lock()
-			r.active--
-			r.pruneLocked()
-			r.mu.Unlock()
-		}()
+		defer release()
 		slog.Info("Tool execution started", "event", "tool.start", "tool_id", req.ToolID, "execution_id", req.ID, "exclusive", req.Exclusive)
 		r.execute(r.root, execRecord, shell, req.Script, req.Env, timeout)
 		snap := execRecord.snapshot(0)
@@ -288,8 +299,8 @@ func (r *Runner) Cancel(id string) (Response, error) {
 func (r *Runner) Wait() {
 	r.mu.Lock()
 	r.closing = true
-	active := make([]*execution, 0, len(r.runs))
-	for _, e := range r.runs {
+	active := make([]*execution, 0, len(r.active))
+	for e := range r.active {
 		active = append(active, e)
 	}
 	r.mu.Unlock()
@@ -340,44 +351,17 @@ func (r *Runner) execute(parent context.Context, e *execution, shell, script str
 	defer os.Remove(resultFile)
 
 	cmd := exec.Command(shell, "-s")
-	configureCmd(cmd)
-	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdin = strings.NewReader(script)
 	writer := &boundedWriter{exec: e}
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 	cmd.Env = buildEnv(r.stateDir, resultFile, env)
 
-	if err := cmd.Start(); err != nil {
+	waitErr := maintenance.RunGroup(execCtx, cmd)
+	if err := waitErr; err != nil && cmd.Process == nil && execCtx.Err() == nil {
 		slog.Warn("Tool command start failed", "event", "tool.start_failed", "tool_id", e.toolID, "cause", logging.Cause(err))
 		e.finish("failed", nil, nil, "exec_start_failed", fmt.Sprintf("无法启动解释器 %s", shell))
 		return
-	}
-
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
-
-	var waitErr error
-	var timedOut bool
-	select {
-	case waitErr = <-waitDone:
-	case <-execCtx.Done():
-		timedOut = errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		terminateProcessGroup(cmd)
-		killTimer := time.NewTimer(gracefulKillDelay)
-		select {
-		case waitErr = <-waitDone:
-			killTimer.Stop()
-		case <-killTimer.C:
-			killProcessGroup(cmd)
-			waitErr = <-waitDone
-		}
-	}
-
-	if errors.Is(waitErr, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
-		waitErr = nil
 	}
 
 	parsedResult := readResultFile(resultFile)
@@ -396,9 +380,9 @@ func (r *Runner) execute(parent context.Context, e *execution, shell, script str
 	e.mu.Unlock()
 
 	switch {
-	case wasCancelled:
+	case wasCancelled || errors.Is(execCtx.Err(), context.Canceled):
 		e.finish("cancelled", &code, parsedResult, "execution_cancelled", "执行已取消")
-	case timedOut:
+	case errors.Is(execCtx.Err(), context.DeadlineExceeded):
 		e.finish("timed_out", &code, parsedResult, "execution_timed_out", fmt.Sprintf("执行超时（%d 秒）", int(timeout.Seconds())))
 	case waitErr != nil:
 		e.finish("failed", &code, parsedResult, "non_zero_exit", fmt.Sprintf("脚本退出码 %d", code))

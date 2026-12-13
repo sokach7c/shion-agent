@@ -40,7 +40,9 @@ fi
 step 'Shell 脚本：语法与 shellcheck'
 scripts=(scripts/build.sh scripts/check.sh)
 runtime=(internal/runtimeassets/agent-upgrade.sh internal/runtimeassets/agent-uninstall.sh)
-bash -n "${scripts[@]}" "${runtime[@]}"
+for script in "${scripts[@]}" "${runtime[@]}"; do
+  bash -n "$script"
+done
 if command -v shellcheck >/dev/null 2>&1; then
   sc=(shellcheck)
 elif command -v uvx >/dev/null 2>&1; then
@@ -48,8 +50,7 @@ elif command -v uvx >/dev/null 2>&1; then
 else
   fail '需要 shellcheck（brew/apt install shellcheck，或安装 uv 以便 uvx 运行）。'
 fi
-"${sc[@]}" --severity=style "${scripts[@]}"
-"${sc[@]}" --severity=warning "${runtime[@]}"
+"${sc[@]}" --severity=style "${scripts[@]}" "${runtime[@]}"
 
 step 'go vet'
 go vet ./...

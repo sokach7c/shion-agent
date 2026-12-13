@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -15,6 +16,24 @@ import (
 	"github.com/sokach7c/shion-agent/internal/transport"
 	"github.com/sokach7c/shion-agent/internal/xray"
 )
+
+func TestMigrationRetryAfterVisibleRename(t *testing.T) {
+	path := t.TempDir() + "/config.yml"
+	identifier := strings.Repeat("a", 32)
+	if err := os.WriteFile(path, []byte("master_url: https://new.test\nmaster_migration_id: "+identifier+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gate := &maintenance.Gate{}
+	handler := New(Deps{Config: &config.Config{MasterURL: "https://old.test"}, ConfigPath: path, Gate: gate})
+	for range 2 {
+		input, _ := json.Marshal(map[string]string{"master_url": "https://new.test", "migration_id": identifier, "expected_digest": config.URLDigest("https://old.test")})
+		response := httptest.NewRecorder()
+		handler.HandleAgentMasterURL(response, httptest.NewRequest("POST", "/", strings.NewReader(string(input))))
+		if response.Code != 200 || !gate.RestartPending() {
+			t.Fatal(response.Code, response.Body)
+		}
+	}
+}
 
 func TestManagementRoutesAndValidationContract(t *testing.T) {
 	routes := append((&xray.Manager{}).Routes(), managed.New(t.TempDir(), managed.Deps{}).Routes()...)

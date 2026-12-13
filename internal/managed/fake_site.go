@@ -27,13 +27,15 @@ import (
 )
 
 type fakeState struct {
-	Access      fakeAccess `json:"access"`
-	Removed     bool       `json:"removed"`
-	Address     string     `json:"address"`
-	Port        int        `json:"port"`
-	Enabled     bool       `json:"enabled"`
-	Digest      string     `json:"digest"`
-	OperationID string     `json:"operation_id"`
+	Access          fakeAccess `json:"access"`
+	Removed         bool       `json:"removed"`
+	Address         string     `json:"address"`
+	Port            int        `json:"port"`
+	Enabled         bool       `json:"enabled"`
+	Digest          string     `json:"digest"`
+	OperationID     string     `json:"operation_id"`
+	OperationDigest string     `json:"operation_digest,omitempty"`
+	DownloadFailed  string     `json:"download_failed,omitempty"`
 }
 type FakeSite struct {
 	root       string
@@ -67,7 +69,19 @@ func fakeRequestDigest(q fakeRequest) string {
 	return hex.EncodeToString(sum[:])
 }
 
-var errWebsiteDownloadPending = errors.New("website download pending")
+var errWebsiteDownload = errors.New("website download failed")
+
+type archiveReader struct {
+	ctx   context.Context
+	input io.Reader
+}
+
+func (reader archiveReader) Read(buffer []byte) (int, error) {
+	if err := reader.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return reader.input.Read(buffer)
+}
 
 func (f *FakeSite) open() error {
 	raw, err := os.ReadFile(filepath.Join(f.dir, "fake-site.json"))
@@ -237,7 +251,7 @@ func (f *FakeSite) start() error {
 	return nil
 }
 func (f *FakeSite) result(status string) map[string]any {
-	return map[string]any{"status": status, "address": f.state.Address, "port": f.state.Port, "enabled": f.state.Enabled, "running": f.server != nil, "digest": f.state.Digest, "removed": f.state.Removed, "access": f.state.Access, "https_running": f.server != nil && f.state.Access.HTTPS}
+	return map[string]any{"status": status, "operation_id": f.state.OperationID, "address": f.state.Address, "port": f.state.Port, "enabled": f.state.Enabled, "running": f.server != nil, "digest": f.state.Digest, "removed": f.state.Removed, "access": f.state.Access, "https_running": f.server != nil && f.state.Access.HTTPS}
 }
 func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot func() error) (map[string]any, error) {
 	f.mu.Lock()
@@ -245,11 +259,23 @@ func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot f
 	if f.broken {
 		return nil, fmt.Errorf("fake site state unavailable")
 	}
+	if q.Action == "receipt" && q.ID != "" && q.ID == f.state.DownloadFailed {
+		return map[string]any{"status": "failed", "operation_id": q.ID, "error_code": "website_download_failed"}, nil
+	}
+	if q.Action == "receipt" && (q.ID == "" || q.ID != f.state.OperationID) {
+		return f.result("unknown"), nil
+	}
 	if q.Action == "status" || q.Action == "receipt" {
 		return f.result("confirmed"), nil
 	}
 	if !validID.MatchString(q.ID) {
 		return nil, fmt.Errorf("invalid operation ID")
+	}
+	if previous := f.state.OperationID; len(q.ID) < len(previous) || len(q.ID) == len(previous) && q.ID <= previous {
+		if q.ID == previous && f.state.OperationDigest == fakeRequestDigest(q) {
+			return f.result("confirmed"), nil
+		}
+		return map[string]any{"status": "failed", "operation_id": q.ID, "error_code": "operation_conflict"}, nil
 	}
 	if q.Action != "deploy" && q.Action != "configure" && q.Action != "start" && q.Action != "stop" && q.Action != "remove" {
 		return nil, fmt.Errorf("invalid action")
@@ -292,8 +318,12 @@ func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot f
 	}
 	if err != nil {
 		slog.Warn("Website operation failed", "event", "fake_site.operation", "operation_id", q.ID, "instance_id", q.InstanceID, "action", logging.Label(q.Action), "cause", logging.Cause(err))
-		if errors.Is(err, errWebsiteDownloadPending) {
-			return map[string]any{"status": "preparing", "error_code": "website_download_pending"}, nil
+		if errors.Is(err, errWebsiteDownload) {
+			f.state.DownloadFailed = q.ID
+			if err := writeJSON(filepath.Join(f.dir, "fake-site.json"), f.state); err != nil {
+				return nil, err
+			}
+			return map[string]any{"status": "failed", "operation_id": q.ID, "error_code": "website_download_failed"}, nil
 		}
 		result = f.result("failed")
 		if f.broken {
@@ -301,8 +331,8 @@ func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot f
 		}
 		result["error_code"] = "fake_site_operation_failed"
 	} else {
-		f.state.OperationID = q.ID
 		if q.Action != "deploy" {
+			f.state.OperationID, f.state.OperationDigest, f.state.DownloadFailed = q.ID, fakeRequestDigest(q), ""
 			err = writeJSON(filepath.Join(f.dir, "fake-site.json"), f.state)
 		}
 		if err != nil {
@@ -336,12 +366,12 @@ func (f *FakeSite) deploy(ctx context.Context, q fakeRequest) error {
 	client := &http.Client{Transport: transport, Timeout: 120 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return fmt.Errorf("redirect rejected") }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return errWebsiteDownloadPending
+		return errWebsiteDownload
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		if resp.StatusCode == 401 || resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500 {
-			return errWebsiteDownloadPending
+			return errWebsiteDownload
 		}
 		return fmt.Errorf("download rejected")
 	}
@@ -359,7 +389,7 @@ func (f *FakeSite) deploy(ctx context.Context, q fakeRequest) error {
 	if err != nil {
 		var networkError net.Error
 		if errors.As(err, &networkError) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.Canceled) {
-			return errWebsiteDownloadPending
+			return errWebsiteDownload
 		}
 		return err
 	}
@@ -381,6 +411,9 @@ func (f *FakeSite) deploy(ctx context.Context, q fakeRequest) error {
 	seen := map[string]bool{}
 	var total int64
 	for _, entry := range reader.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		name := strings.TrimSuffix(entry.Name, "/")
 		if name == "" || name == "." || strings.Contains(name, "\\") || strings.Contains(name, ":") || strings.HasPrefix(name, "/") || path.Clean(name) != name || name == ".." || strings.HasPrefix(name, "../") || entry.Flags&1 != 0 || seen[name] || (!entry.Mode().IsRegular() && !entry.FileInfo().IsDir()) {
 			return fmt.Errorf("unsafe archive")
@@ -412,10 +445,16 @@ func (f *FakeSite) deploy(ctx context.Context, q fakeRequest) error {
 			input.Close()
 			return err
 		}
-		n, copyErr := io.Copy(output, io.LimitReader(input, int64(entry.UncompressedSize64)+1))
+		n, copyErr := io.Copy(output, io.LimitReader(archiveReader{ctx, input}, int64(entry.UncompressedSize64)+1))
 		input.Close()
-		syncErr := output.Sync()
+		var syncErr error
+		if copyErr == nil && ctx.Err() == nil {
+			syncErr = output.Sync()
+		}
 		closeErr := output.Close()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if copyErr != nil || syncErr != nil || closeErr != nil || n != int64(entry.UncompressedSize64) {
 			return fmt.Errorf("invalid archive entry")
 		}
@@ -433,6 +472,9 @@ func (f *FakeSite) deploy(ctx context.Context, q fakeRequest) error {
 		return fmt.Errorf("index missing")
 	}
 	if err = filepath.WalkDir(root, func(name string, entry os.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -443,7 +485,13 @@ func (f *FakeSite) deploy(ctx context.Context, q fakeRequest) error {
 	}); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err = writeJSON(filepath.Join(f.dir, "fake-site-previous-state.json"), f.state); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	wasRunning := f.server != nil
@@ -506,7 +554,7 @@ func (f *FakeSite) deploy(ctx context.Context, q fakeRequest) error {
 	}
 	oldState := f.state
 	f.state.Digest = q.Digest
-	f.state.OperationID = q.ID
+	f.state.OperationID, f.state.OperationDigest, f.state.DownloadFailed = q.ID, fakeRequestDigest(q), ""
 	if err = writeJSON(filepath.Join(f.dir, "fake-site.json"), f.state); err != nil {
 		f.state = oldState
 		f.broken = true

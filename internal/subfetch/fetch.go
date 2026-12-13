@@ -172,6 +172,7 @@ func (f *Fetcher) fetch(ctx context.Context, req Request, limit int) Result {
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		next.Header.Del("Referer")
 		if len(via) > maxRedirects {
 			return failure("redirect_limit")
 		}

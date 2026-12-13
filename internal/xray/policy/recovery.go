@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 
 	"golang.org/x/time/rate"
@@ -14,12 +15,29 @@ import (
 // Recovery is an authenticated, immutable controller baseline for a fresh install.
 // It does not renew an authorization lease or open any traffic gate.
 type Recovery struct {
+	Offset     int         `json:"offset,omitempty"`
+	Total      int         `json:"total,omitempty"`
+	Digest     string      `json:"digest,omitempty"`
 	Traffic    TrafficDays `json:"client_traffic_days,omitempty"`
 	ID         string      `json:"id"`
 	Generation string      `json:"generation"`
 	Sequence   uint64      `json:"sequence,string"`
 	Records    []Usage     `json:"records"`
 	Stopped    bool        `json:"stopped"`
+}
+
+func baselineDigest(r Recovery) string {
+	hash := sha256.New()
+	encoder := json.NewEncoder(hash)
+	_ = encoder.Encode([]any{r.ID, r.Generation, r.Sequence, r.Stopped})
+	for _, day := range slices.Sorted(maps.Keys(r.Traffic)) {
+		count := r.Traffic[day]
+		_ = encoder.Encode([]int64{day, count.Rx, count.Tx, count.Legacy})
+	}
+	for _, usage := range r.Records {
+		_ = encoder.Encode([]any{usage.UserUUID, usage.InboundID, usage.Uplink, usage.Downlink, usage.Billed, usage.Remainder, usage.PeriodStart.UnixMilli(), usage.NextReset.UnixMilli(), usage.ResetSequence, usage.Connections, usage.State})
+	}
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 func (m *PolicyManager) RecoveredStopped() bool {
@@ -45,15 +63,6 @@ func (m *PolicyManager) Recover(r Recovery) error {
 	}
 	sum := sha256.Sum256(encoded)
 	digest := hex.EncodeToString(sum[:])
-	rows := make(map[string]Usage, len(r.Records))
-	for _, u := range r.Records {
-		k := key(u.UserUUID, u.InboundID)
-		_, duplicate := rows[k]
-		if duplicate || validUsage(u) != nil || u.Connections != 0 || u.State != "revoked" {
-			return fmt.Errorf("invalid ledger recovery")
-		}
-		rows[k] = u
-	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 	m.mu.Lock()
@@ -63,11 +72,46 @@ func (m *PolicyManager) Recover(r Recovery) error {
 	if !m.Healthy() || r.Generation != m.generation {
 		return fmt.Errorf("ledger recovery conflict")
 	}
+	chunked := r.Digest != "" || r.Total != 0 || r.Offset != 0
+	if chunked {
+		if len(r.Digest) != 64 || r.Total <= 4096 || r.Total > 100000 || r.Offset < 0 || r.Offset%4096 != 0 || r.Offset >= r.Total || len(r.Records) != min(4096, r.Total-r.Offset) {
+			return fmt.Errorf("invalid recovery chunk")
+		}
+		digest = r.Digest
+	}
 	if m.recoveryID == r.ID && m.recoveryDigest == digest {
 		return nil
 	}
 	if m.sequence != 1 || len(m.durable) != 0 || len(m.accounts) != 0 || m.recoveryID != "" || !m.LeaseExpired() {
 		return fmt.Errorf("ledger recovery requires fresh installation")
+	}
+	if chunked {
+		if r.Offset == 0 {
+			m.staging = &Recovery{ID: r.ID, Digest: digest, Total: r.Total, Sequence: r.Sequence, Stopped: r.Stopped, Traffic: maps.Clone(r.Traffic)}
+		}
+		stage := m.staging
+		if stage == nil || stage.ID != r.ID || stage.Digest != digest || stage.Sequence != r.Sequence || stage.Total != r.Total || stage.Stopped != r.Stopped || !maps.Equal(stage.Traffic, r.Traffic) || len(stage.Records) != r.Offset {
+			return fmt.Errorf("recovery cursor mismatch")
+		}
+		stage.Records = append(stage.Records, r.Records...)
+		if len(stage.Records) < r.Total {
+			return nil
+		}
+		r.Records = stage.Records
+		m.staging = nil
+		if baselineDigest(r) != digest {
+			return fmt.Errorf("ledger recovery digest mismatch")
+		}
+	}
+	rows := make(map[string]Usage, len(r.Records))
+	for _, usage := range r.Records {
+		identity := key(usage.UserUUID, usage.InboundID)
+		_, duplicate := rows[identity]
+		if duplicate || validUsage(usage) != nil || usage.Connections != 0 || usage.State != "revoked" {
+			return fmt.Errorf("invalid ledger recovery")
+		}
+		usage.archived = chunked
+		rows[identity] = usage
 	}
 	baseline := batch{Traffic: r.Traffic, Generation: m.generation, Sequence: r.Sequence, Records: rows, RecoveryID: r.ID, RecoveryDigest: digest, RecoveredStopped: r.Stopped}
 	if m.store == nil {

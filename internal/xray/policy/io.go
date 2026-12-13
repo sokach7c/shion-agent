@@ -36,7 +36,6 @@ func (r *policyReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			r.session.Close()
 			return nil, chargeErr
 		}
-		r.session.manager.traffic.record(int64(mb.Len()))
 	}
 	if err != nil {
 		if err != io.EOF {
@@ -67,7 +66,6 @@ func (w *policyWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		w.session.Close()
 		return err
 	}
-	w.session.manager.traffic.record(int64(size))
 	return nil
 }
 func (w *policyWriter) Close() error {
