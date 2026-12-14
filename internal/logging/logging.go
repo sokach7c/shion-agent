@@ -75,7 +75,7 @@ func ConfigSecrets(data []byte) {
 				key := strings.ToLower(k)
 				if key == "id" || key == "password" || key == "privatekey" || key == "secretkey" || key == "auth" || key == "secret" || key == "pass" {
 					if text, ok := v.(string); ok {
-						if len(text) >= 4 {
+						if len(text) >= 4 && !(key == "auth" && (strings.EqualFold(text, "password") || strings.EqualFold(text, "noauth"))) {
 							found[text] = true
 						}
 					}
@@ -103,15 +103,16 @@ func CommitConfigSecrets() {
 }
 func Redact(value string) string {
 	value = pem.ReplaceAllString(value, "[private key redacted]")
+	value = urls.ReplaceAllString(value, "[URL redacted]")
+	value = bearer.ReplaceAllString(value, "Bearer [redacted]")
+	value = credentials.ReplaceAllString(value, "$1=[redacted]")
 	secretsMu.RLock()
 	registered := redactions
 	secretsMu.RUnlock()
 	if registered != nil {
 		value = registered.Replace(value)
 	}
-	value = urls.ReplaceAllString(value, "[URL redacted]")
-	value = bearer.ReplaceAllString(value, "Bearer [redacted]")
-	return credentials.ReplaceAllString(value, "$1=[redacted]")
+	return value
 }
 
 type Writer struct {

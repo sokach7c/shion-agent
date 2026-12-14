@@ -366,6 +366,12 @@ func (d *Dispatcher) routedDispatch(ctx context.Context, link *transport.Link, d
 		var err error
 		ctx, link, err = d.Policies.Wrap(ctx, inbound.Tag, email, policySource(inbound), link)
 		if err != nil {
+			errors.LogWarningInner(ctx, err, "policy rejected inbound ", inbound.Tag)
+			if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
+				accessMessage.Status = log.AccessRejected
+				accessMessage.Reason = err
+				log.Record(accessMessage)
+			}
 			common.Interrupt(link.Reader)
 			common.Interrupt(link.Writer)
 			return

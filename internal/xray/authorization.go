@@ -104,34 +104,33 @@ func guardedProtocol(protocol string) bool {
 	return protocol == "vless" || protocol == "vmess" || protocol == "trojan" || protocol == "hysteria" || protocol == "shadowsocks" || accountProtocol(protocol)
 }
 
-func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *Authorization) (*conf.Config, []limiter.Policy, []limiter.InboundGuard, error) {
-	if cfg == nil {
-		return nil, nil, nil, fmt.Errorf("base configuration unavailable")
-	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, nil, nil, err
+// overlayAuthorization patches only guarded inbound credentials on the canonical
+// JSON document instead of marshaling *conf.Config back out, so Xray structs with
+// non-omitempty json.RawMessage fields (such as REALITY target/dest or XHTTP/KCP
+// options) are never corrupted on round-trip.
+func overlayAuthorization(base []byte, baseRevision string, authorization *Authorization) ([]byte, *conf.Config, []limiter.Policy, []limiter.InboundGuard, error) {
+	if len(base) == 0 {
+		return nil, nil, nil, nil, fmt.Errorf("base configuration unavailable")
 	}
 	var document map[string]json.RawMessage
-	if err = json.Unmarshal(raw, &document); err != nil {
-		return nil, nil, nil, err
+	if err := json.Unmarshal(base, &document); err != nil {
+		return nil, nil, nil, nil, err
 	}
-	delete(document, "env")
 	var inbounds []map[string]json.RawMessage
-	if len(document["inbounds"]) > 0 {
-		if err = json.Unmarshal(document["inbounds"], &inbounds); err != nil {
-			return nil, nil, nil, err
+	if rawInbounds := bytes.TrimSpace(document["inbounds"]); len(rawInbounds) > 0 && !bytes.Equal(rawInbounds, []byte("null")) {
+		if err := json.Unmarshal(rawInbounds, &inbounds); err != nil {
+			return nil, nil, nil, nil, err
 		}
 	}
 	entries := map[string]AuthorizedInbound{}
 	if authorization != nil {
 		selected, ok := authorization.entriesFor(baseRevision)
 		if !ok {
-			return nil, nil, nil, fmt.Errorf("authorization for publication unavailable")
+			return nil, nil, nil, nil, fmt.Errorf("authorization for publication unavailable")
 		}
 		for _, entry := range selected {
 			if _, exists := entries[entry.Tag]; exists {
-				return nil, nil, nil, fmt.Errorf("duplicate authorization tag")
+				return nil, nil, nil, nil, fmt.Errorf("duplicate authorization tag")
 			}
 			entries[entry.Tag] = entry
 		}
@@ -141,8 +140,8 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 	for _, inbound := range inbounds {
 		tag, tagErr := optionalString(inbound["tag"])
 		protocol, protocolErr := optionalString(inbound["protocol"])
-		if err = errors.Join(tagErr, protocolErr); err != nil {
-			return nil, nil, nil, fmt.Errorf("invalid inbound tag or protocol: %w", err)
+		if err := errors.Join(tagErr, protocolErr); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("invalid inbound tag or protocol: %w", err)
 		}
 		switch protocol {
 		case "vless", "vmess", "trojan", "hysteria", "shadowsocks", "http", "mixed", "socks":
@@ -152,8 +151,10 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 		entry, managed := entries[tag]
 		managed = managed && entry.Protocol == protocol
 		settings := map[string]json.RawMessage{}
-		if err = json.Unmarshal(inbound["settings"], &settings); err != nil {
-			return nil, nil, nil, err
+		if rawSettings := bytes.TrimSpace(inbound["settings"]); len(rawSettings) > 0 && !bytes.Equal(rawSettings, []byte("null")) {
+			if err := json.Unmarshal(rawSettings, &settings); err != nil {
+				return nil, nil, nil, nil, err
+			}
 		}
 		field := "clients"
 		if accountProtocol(protocol) {
@@ -165,9 +166,10 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 		guarded := guardedProtocol(protocol)
 		route := false
 		if managed {
+			var err error
 			route, err = entry.routeEnabled()
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 		}
 		if guarded {
@@ -175,8 +177,9 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 		}
 		var method string
 		if protocol == "shadowsocks" {
+			var err error
 			if method, err = optionalString(settings["method"]); err != nil {
-				return nil, nil, nil, fmt.Errorf("invalid shadowsocks method: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("invalid shadowsocks method: %w", err)
 			}
 			if !strings.HasPrefix(method, "2022-") {
 				delete(settings, "password")
@@ -186,7 +189,7 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 			names := map[string]bool{}
 			for _, policy := range entry.Policies {
 				if policy.Tag != tag || !limiter.ManagedIdentity(policy.Email) || names[policy.Email] {
-					return nil, nil, nil, fmt.Errorf("invalid managed identity")
+					return nil, nil, nil, nil, fmt.Errorf("invalid managed identity")
 				}
 				names[policy.Email] = true
 			}
@@ -196,17 +199,17 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 					User  string `json:"user"`
 					Pass  string `json:"pass"`
 				}
-				if err = json.Unmarshal(client, &identity); err != nil || !names[identity.Email] {
-					return nil, nil, nil, fmt.Errorf("credential missing policy")
+				if err := json.Unmarshal(client, &identity); err != nil || !names[identity.Email] {
+					return nil, nil, nil, nil, fmt.Errorf("credential missing policy")
 				}
 				if accountProtocol(protocol) && (identity.User != identity.Email || strings.Contains(identity.User, ":") || identity.Pass == "") {
-					return nil, nil, nil, fmt.Errorf("invalid managed proxy account")
+					return nil, nil, nil, nil, fmt.Errorf("invalid managed proxy account")
 				}
 				delete(names, identity.Email)
 				kept = append(kept, client)
 			}
 			if len(names) > 0 {
-				return nil, nil, nil, fmt.Errorf("policy missing credential")
+				return nil, nil, nil, nil, fmt.Errorf("policy missing credential")
 			}
 			policies = append(policies, entry.Policies...)
 			if route {
@@ -218,8 +221,8 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 		// authenticated/multi-user mode without creating a usable credential.
 		if guarded && len(kept) == 0 && (accountProtocol(protocol) || protocol == "shadowsocks") {
 			secret := make([]byte, 32)
-			if _, err = rand.Read(secret); err != nil {
-				return nil, nil, nil, err
+			if _, err := rand.Read(secret); err != nil {
+				return nil, nil, nil, nil, err
 			}
 			deny := map[string]string{"email": "shion:deny"}
 			if accountProtocol(protocol) {
@@ -240,31 +243,35 @@ func overlayAuthorization(cfg *conf.Config, baseRevision string, authorization *
 		if accountProtocol(protocol) && guarded {
 			settings["auth"] = json.RawMessage(`"password"`)
 		}
+		var err error
 		settings[field], err = json.Marshal(kept)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		inbound["settings"], err = json.Marshal(settings)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
-	if err = limiter.ValidatePolicies(policies); err != nil {
-		return nil, nil, nil, err
+	if err := limiter.ValidatePolicies(policies); err != nil {
+		return nil, nil, nil, nil, err
 	}
-	if err = limiter.ValidateInboundGuards(guards); err != nil {
-		return nil, nil, nil, err
+	if err := limiter.ValidateInboundGuards(guards); err != nil {
+		return nil, nil, nil, nil, err
 	}
-	document["inbounds"], err = json.Marshal(inbounds)
+	if inbounds != nil {
+		var err error
+		document["inbounds"], err = json.Marshal(inbounds)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+	raw, err := json.Marshal(document)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-	raw, err = json.Marshal(document)
-	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	candidate, err := ParseConfig(raw)
-	return candidate, policies, guards, err
+	return raw, candidate, policies, guards, err
 }
 
 // stageAuthorization runs under the owner lock. Revocations update the policy
@@ -366,7 +373,7 @@ func (m *Manager) stageAuthorization(a Authorization) error {
 	return nil
 }
 func (m *Manager) buildAuthorized(p *Publication) (*conf.Config, *core.Config, error) {
-	cfg, err := prepare([]byte(p.Config))
+	canonical, _, err := prepareCanonical([]byte(p.Config))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -374,11 +381,10 @@ func (m *Manager) buildAuthorized(p *Publication) (*conf.Config, *core.Config, e
 	if _, ok := auth.entriesFor(p.Revision); !ok {
 		return nil, nil, fmt.Errorf("authorization for publication unavailable")
 	}
-	candidate, policies, guards, err := overlayAuthorization(cfg, p.Revision, auth)
+	secretData, candidate, policies, guards, err := overlayAuthorization(canonical, p.Revision, auth)
 	if err != nil {
 		return nil, nil, logging.Stage("overlay_authorization", err)
 	}
-	secretData, _ := json.Marshal(candidate)
 	logging.ConfigSecrets(secretData)
 	pb, err := candidate.Build()
 	if err != nil {

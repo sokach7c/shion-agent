@@ -85,3 +85,18 @@ func TestTruncateResetsRotatingWriter(t *testing.T) {
 		t.Fatal(string(data), err)
 	}
 }
+
+func TestConfigSecretsIgnoresSocksAuthModeAndPreservesCredentialRedaction(t *testing.T) {
+	t.Cleanup(func() {
+		ConfigSecrets([]byte(`{}`))
+		CommitConfigSecrets()
+		ConfigSecrets([]byte(`{}`))
+		CommitConfigSecrets()
+	})
+	ConfigSecrets([]byte(`{"inbounds":[{"protocol":"mixed","settings":{"auth":"password","accounts":[{"user":"u","pass":"super-pass-123"}]}}]}`))
+	CommitConfigSecrets()
+	got := Redact("password=topsecret super-pass-123")
+	if strings.Contains(got, "topsecret") || strings.Contains(got, "super-pass-123") || !strings.Contains(got, "password=[redacted]") {
+		t.Fatalf("unexpected redaction result: %q", got)
+	}
+}

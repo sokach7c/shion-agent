@@ -9,6 +9,7 @@ import (
 
 	limiter "github.com/sokach7c/shion-agent/internal/xray/policy"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -187,5 +188,48 @@ func TestRoutedDispatchAccountsAuthorizedTraffic(t *testing.T) {
 	}
 	if charged == 0 {
 		t.Fatal("authorized traffic was not accounted")
+	}
+}
+
+type captureLogHandler struct {
+	messages chan log.Message
+}
+
+func (h captureLogHandler) Handle(msg log.Message) {
+	select {
+	case h.messages <- msg:
+	default:
+	}
+}
+
+type noopLogHandler struct{}
+
+func (noopLogHandler) Handle(log.Message) {}
+
+func TestRoutedDispatchRecordsRejectedAccessLog(t *testing.T) {
+	pm, p := managedPolicies(t)
+	logs := captureLogHandler{messages: make(chan log.Message, 8)}
+	log.RegisterHandler(logs)
+	t.Cleanup(func() { log.RegisterHandler(noopLogHandler{}) })
+
+	handler := captureHandler{links: make(chan *transport.Link, 1)}
+	d := &Dispatcher{Policies: pm, ohm: singleOutbound{handler: handler}}
+	access := &log.AccessMessage{From: "192.0.2.1:4433", To: "tcp:127.0.0.1:80", Status: log.AccessAccepted, Email: limiter.RouteIdentity}
+	ctx := log.ContextWithAccessMessage(dispatchContext(p.Tag, limiter.RouteIdentity), access)
+	uplinkReader, _ := pipe.New()
+	_, downlinkWriter := pipe.New()
+	d.routedDispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, net.TCPDestination(net.LocalHostIP, 80))
+
+	if access.Status != log.AccessRejected || access.Reason == nil {
+		t.Fatalf("expected rejected access log, got status=%q reason=%v", access.Status, access.Reason)
+	}
+	foundAccess := false
+	for len(logs.messages) > 0 {
+		if msg, ok := (<-logs.messages).(*log.AccessMessage); ok && msg == access {
+			foundAccess = true
+		}
+	}
+	if !foundAccess {
+		t.Fatal("rejected AccessMessage was not recorded")
 	}
 }
