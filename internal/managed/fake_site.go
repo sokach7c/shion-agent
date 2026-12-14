@@ -37,6 +37,11 @@ type fakeState struct {
 	OperationDigest string     `json:"operation_digest,omitempty"`
 	DownloadFailed  string     `json:"download_failed,omitempty"`
 }
+type fakeSnapshot struct {
+	state   fakeState
+	running bool
+	broken  bool
+}
 type FakeSite struct {
 	root       string
 	mu         sync.RWMutex
@@ -44,6 +49,7 @@ type FakeSite struct {
 	server     *http.Server
 	directory  *os.Root
 	tlsCurrent atomic.Pointer[websiteTLS]
+	snap       atomic.Pointer[fakeSnapshot]
 	instanceID string
 	dir        string
 	origin     string
@@ -83,7 +89,48 @@ func (reader archiveReader) Read(buffer []byte) (int, error) {
 	return reader.input.Read(buffer)
 }
 
+func (f *FakeSite) publishSnapshot() {
+	f.snap.Store(&fakeSnapshot{
+		state:   f.state,
+		running: f.server != nil,
+		broken:  f.broken,
+	})
+}
+
+func snapshotResult(status string, snap fakeSnapshot) map[string]any {
+	return map[string]any{
+		"status":        status,
+		"operation_id":  snap.state.OperationID,
+		"address":       snap.state.Address,
+		"port":          snap.state.Port,
+		"enabled":       snap.state.Enabled,
+		"running":       snap.running,
+		"digest":        snap.state.Digest,
+		"removed":       snap.state.Removed,
+		"access":        snap.state.Access,
+		"https_running": snap.running && snap.state.Access.HTTPS,
+	}
+}
+
+func (f *FakeSite) statusResult() (map[string]any, error) {
+	if snap := f.snap.Load(); snap != nil {
+		if snap.broken {
+			return nil, fmt.Errorf("fake site state unavailable")
+		}
+		return snapshotResult("confirmed", *snap), nil
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.broken {
+		return nil, fmt.Errorf("fake site state unavailable")
+	}
+	return f.result("confirmed"), nil
+}
+
 func (f *FakeSite) open() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	defer f.publishSnapshot()
 	raw, err := os.ReadFile(filepath.Join(f.dir, "fake-site.json"))
 	if err == nil {
 		err = json.Unmarshal(raw, &f.state)
@@ -154,6 +201,7 @@ func (f *FakeSite) stop() {
 		_ = f.directory.Close()
 		f.directory = nil
 	}
+	f.publishSnapshot()
 }
 
 // openSiteFile opens a regular file, serving a directory through its index.html.
@@ -237,6 +285,7 @@ func (f *FakeSite) start() error {
 	}
 	f.directory, started = root, true
 	f.server = srv
+	f.publishSnapshot()
 	port := f.state.Port
 	go func() {
 		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
@@ -246,16 +295,18 @@ func (f *FakeSite) start() error {
 		defer f.mu.Unlock()
 		if f.server == srv {
 			f.server = nil
+			f.publishSnapshot()
 		}
 	}()
 	return nil
 }
 func (f *FakeSite) result(status string) map[string]any {
-	return map[string]any{"status": status, "operation_id": f.state.OperationID, "address": f.state.Address, "port": f.state.Port, "enabled": f.state.Enabled, "running": f.server != nil, "digest": f.state.Digest, "removed": f.state.Removed, "access": f.state.Access, "https_running": f.server != nil && f.state.Access.HTTPS}
+	return snapshotResult(status, fakeSnapshot{state: f.state, running: f.server != nil, broken: f.broken})
 }
 func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot func() error) (map[string]any, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.publishSnapshot()
 	if f.broken {
 		return nil, fmt.Errorf("fake site state unavailable")
 	}

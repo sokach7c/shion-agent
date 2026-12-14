@@ -108,17 +108,20 @@ func (f *FakeSite) serveTLS(handler http.Handler) error {
 		return &active.certificate, nil
 	}}
 	f.server = srv
+	f.publishSnapshot()
 	go func() {
 		_ = srv.Serve(tls.NewListener(listener, cfg))
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.server == srv {
 			f.server = nil
+			f.publishSnapshot()
 		}
 	}()
 	if err := f.verifyTLS(current); err != nil {
 		_ = srv.Close()
 		f.server = nil
+		f.publishSnapshot()
 		return err
 	}
 	return nil
@@ -169,16 +172,16 @@ func (f *FakeSite) configure(q fakeRequest) error {
 		return fmt.Errorf("invalid listener")
 	}
 	old := f.state
+	wasRunning := f.server != nil
 	previousTLS := f.tlsCurrent.Load()
 	// A certificate-only change does not restart listeners or revive a stopped site.
+	// If the site is enabled but its listener is down (e.g. startup failed on an
+	// expired certificate), fall through so configure starts it with the new certificate.
 	if old.Address == q.Address && old.Port == q.Port && old.Access.HTTPS == q.Access.HTTPS &&
-		old.Access.HTTPSAddress == q.Access.HTTPSAddress && old.Access.HTTPSPort == q.Access.HTTPSPort {
+		old.Access.HTTPSAddress == q.Access.HTTPSAddress && old.Access.HTTPSPort == q.Access.HTTPSPort &&
+		(!old.Enabled || wasRunning) {
 		f.tlsCurrent.Store(next)
 		if next != nil && old.Enabled {
-			if f.server == nil {
-				f.tlsCurrent.Store(previousTLS)
-				return fmt.Errorf("website HTTPS listener unavailable")
-			}
 			if err = f.verifyTLS(next); err != nil {
 				f.tlsCurrent.Store(previousTLS)
 				return err
@@ -195,7 +198,7 @@ func (f *FakeSite) configure(q fakeRequest) error {
 	if err != nil {
 		f.stop()
 		f.state = old
-		if old.Enabled {
+		if old.Enabled && wasRunning {
 			if restoreErr := f.start(); restoreErr != nil {
 				f.broken = true
 			}

@@ -1,17 +1,25 @@
 package managed
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/sokach7c/shion-agent/internal/maintenance"
 	"github.com/sokach7c/shion-agent/internal/warp"
 )
 
@@ -225,5 +233,144 @@ func TestFakeSiteReceiptDoesNotFenceLaterOperations(t *testing.T) {
 	result, err = s.FakeSite.operation(context.Background(), q)
 	if err != nil || result["removed"] != true || result["status"] != "confirmed" {
 		t.Fatal(result, err)
+	}
+}
+
+func TestFakeSiteStatusIsNonBlockingDuringDeployDownload(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("<h1>ok</h1>")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payloadBytes := buf.Bytes()
+	sum := sha256.Sum256(payloadBytes)
+	digest := hex.EncodeToString(sum[:])
+
+	downloading := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		close(downloading)
+		<-release
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write(payloadBytes)
+	}))
+	defer server.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := New(t.TempDir(), Deps{Root: rootCtx, Gate: &maintenance.Gate{}})
+	if err := s.OpenFakeSite(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		s.Wait()
+		s.FakeSite.Close()
+	}()
+
+	deployReq := json.RawMessage(fmt.Sprintf(
+		`{"kind":"fake_site","payload":{"id":"10","instance_id":"42","action":"deploy","address":"127.0.0.1","port":%d,"url":%q,"digest":%q,"size":%d,"access":{"address":"127.0.0.1","port":%d,"https":false}}}`,
+		port, server.URL+"/site.zip", digest, len(payloadBytes), port,
+	))
+	if out, err := s.Dispatch(context.Background(), deployReq); err != nil || !strings.Contains(string(out), `"running"`) {
+		t.Fatalf("deploy dispatch failed: %s %v", out, err)
+	}
+	select {
+	case <-downloading:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deploy download did not start")
+	}
+
+	// Read-only status must return immediately without blocking behind the active download.
+	statusCtx, statusCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer statusCancel()
+	statusReq := json.RawMessage(`{"kind":"fake_site","payload":{"action":"status","instance_id":"42"}}`)
+	out, err := s.Dispatch(statusCtx, statusReq)
+	if err != nil {
+		t.Fatalf("status blocked during deploy download: %v", err)
+	}
+	var snap map[string]any
+	if err := json.Unmarshal(out, &snap); err != nil || snap["status"] != "confirmed" || snap["running"] != false {
+		t.Fatalf("unexpected status during download: %s %v", out, err)
+	}
+
+	close(release)
+	receiptReq := json.RawMessage(`{"kind":"fake_site","payload":{"id":"10","instance_id":"42","action":"receipt"}}`)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err = s.Dispatch(context.Background(), receiptReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(out), `"status":"confirmed"`) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(string(out), `"running":true`) || !strings.Contains(string(out), digest) {
+		t.Fatalf("deploy did not confirm: %s", out)
+	}
+}
+
+func TestFakeSiteConfigureRecoversEnabledStoppedListener(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	s := New(t.TempDir(), Deps{})
+	if err := s.OpenFakeSite("http://controller"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.FakeSite.Close()
+
+	f := s.FakeSite.newSite("42")
+	if err := os.MkdirAll(f.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "index.html"), []byte("<h1>ok</h1>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.state = fakeState{
+		Address:     "127.0.0.1",
+		Port:        port,
+		Enabled:     true,
+		Digest:      strings.Repeat("a", 64),
+		OperationID: "1",
+		Access:      fakeAccess{Address: "127.0.0.1", Port: port, HTTPS: false},
+	}
+	f.publishSnapshot()
+	s.FakeSite.sites["42"] = f
+
+	// Simulate an enabled site whose listener is down (e.g., failed at startup):
+	// configure with the same address/port must restart the listener instead of failing.
+	result, err := s.FakeSite.operation(context.Background(), fakeRequest{
+		ID:         "2",
+		InstanceID: "42",
+		Action:     "configure",
+		Address:    "127.0.0.1",
+		Port:       port,
+		Access:     fakeAccess{Address: "127.0.0.1", Port: port, HTTPS: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["status"] != "confirmed" || result["running"] != true || result["enabled"] != true {
+		t.Fatalf("expected configure to recover stopped listener, got %+v", result)
 	}
 }

@@ -18,7 +18,7 @@ import (
 // The managed dispatcher serializes mutations, including the single-site check.
 // fake-sites.json persists the registered instance IDs.
 type FakeSites struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	dir, origin string
 	sites       map[string]*FakeSite
 	broken      bool
@@ -64,53 +64,81 @@ func (m *FakeSites) saveRegistry() error {
 }
 
 func (m *FakeSites) newSite(id string) *FakeSite {
-	return &FakeSite{
+	f := &FakeSite{
 		instanceID: id,
 		dir:        filepath.Join(m.dir, "fake-sites", id),
 		root:       FakeSiteRoot(m.dir, id),
 		origin:     m.origin,
 		state:      fakeState{Address: "127.0.0.1", Port: 20667},
 	}
+	f.publishSnapshot()
+	return f
 }
 
 func (m *FakeSites) Close() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, f := range m.sites {
+	sites := slices.Collect(maps.Values(m.sites))
+	m.mu.Unlock()
+	for _, f := range sites {
 		f.Close()
 	}
 }
 
+// operation routes one website request. Read-only status uses the lock-free snapshot
+// path; mutating actions rely on Service.execSem to serialize cross-instance checks
+// (including checkSiteSlot) so m.mu is never held across long downloads.
 func (m *FakeSites) operation(ctx context.Context, q fakeRequest) (map[string]any, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.broken {
-		return nil, fmt.Errorf("website registry unavailable")
-	}
 	if !validID.MatchString(q.InstanceID) {
 		return nil, fmt.Errorf("invalid website instance")
+	}
+	if q.Action == "status" {
+		m.mu.RLock()
+		broken := m.broken
+		f := m.sites[q.InstanceID]
+		m.mu.RUnlock()
+		if broken {
+			return nil, fmt.Errorf("website registry unavailable")
+		}
+		if f == nil {
+			return map[string]any{"status": "confirmed", "running": false, "removed": true, "instance_id": q.InstanceID}, nil
+		}
+		result, err := f.statusResult()
+		if result != nil {
+			result["instance_id"] = q.InstanceID
+		}
+		return result, err
+	}
+	m.mu.Lock()
+	if m.broken {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("website registry unavailable")
 	}
 	f := m.sites[q.InstanceID]
 	if f == nil {
 		switch q.Action {
 		case "receipt":
+			m.mu.Unlock()
 			return map[string]any{"status": "unknown", "instance_id": q.InstanceID}, nil
-		case "status":
-			return map[string]any{"status": "confirmed", "running": false, "removed": true, "instance_id": q.InstanceID}, nil
 		case "deploy", "remove":
 		default:
+			m.mu.Unlock()
 			return nil, fmt.Errorf("website instance missing")
 		}
 		f = m.newSite(q.InstanceID)
 		m.sites[q.InstanceID] = f
 		if err := m.saveRegistry(); err != nil {
 			delete(m.sites, q.InstanceID)
+			m.mu.Unlock()
 			return nil, err
 		}
 		if err := f.open(); err != nil {
+			f.mu.Lock()
 			f.broken = true
+			f.publishSnapshot()
+			f.mu.Unlock()
 		}
 	}
+	m.mu.Unlock()
 	result, err := f.operation(ctx, q, func() error { return m.checkSiteSlot(q.InstanceID) })
 	if result != nil {
 		result["instance_id"] = q.InstanceID
@@ -119,6 +147,8 @@ func (m *FakeSites) operation(ctx context.Context, q fakeRequest) (map[string]an
 }
 
 func (m *FakeSites) checkSiteSlot(instanceID string) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	for id, site := range m.sites {
 		if id != instanceID && site.occupiesSlot() {
 			return fmt.Errorf("another website instance configured")
@@ -128,6 +158,11 @@ func (m *FakeSites) checkSiteSlot(instanceID string) error {
 }
 
 func (f *FakeSite) occupiesSlot() bool {
+	if snap := f.snap.Load(); snap != nil {
+		// A stopped but configured site still reserves the single listener slot.
+		return snap.broken || snap.running ||
+			!snap.state.Removed && (snap.state.Enabled || snap.state.Digest != "" || snap.state.OperationID != "")
+	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	// A stopped but configured site still reserves the single listener slot.

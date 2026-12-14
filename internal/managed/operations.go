@@ -107,7 +107,8 @@ func parseFakeSite(s *Service, _, payload json.RawMessage) (operation, error) {
 	if strictjson.Unmarshal(payload, &p) != nil || s.FakeSite == nil || !validID.MatchString(p.InstanceID) || !slices.Contains([]string{"status", "receipt", "deploy", "configure", "start", "stop", "remove"}, p.Action) {
 		return operation{}, fmt.Errorf("invalid website request")
 	}
-	// Status observes live state; receipt checks in-flight/failed jobs first, then live state.
+	// Status observes live state without waiting behind long downloads or other
+	// managed operations; receipt checks in-flight/failed jobs first, then live state.
 	observation := p.Action == "status" || p.Action == "receipt"
 	return operation{
 		action: p.Action, id: p.ID, key: "fake_site:" + p.ID + ":" + p.InstanceID,
@@ -115,6 +116,7 @@ func parseFakeSite(s *Service, _, payload json.RawMessage) (operation, error) {
 		mutating:    !observation,
 		receipt:     p.Action == "receipt",
 		liveReceipt: p.Action == "receipt",
+		concurrent:  p.Action == "status",
 		run:         func(ctx context.Context) (any, error) { return s.FakeSite.operation(ctx, p) },
 	}, nil
 }

@@ -2,9 +2,12 @@ package xray
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sokach7c/shion-agent/internal/strictjson"
 )
@@ -53,4 +56,57 @@ func TestSyncResponseDeclaresControllerFields(t *testing.T) {
 	if strictjson.Unmarshal([]byte(`{"authorization":null,"surprise":true}`), &result) == nil {
 		t.Fatal("undeclared field accepted")
 	}
+}
+
+func TestSyncDeliversCommandReceiptImmediately(t *testing.T) {
+	m := New(filepath.Join(t.TempDir(), "state.json"))
+	t.Cleanup(func() { _ = m.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	receiptDelivered := make(chan time.Duration, 1)
+	var exchanges atomic.Int32
+	var commandSentAt time.Time
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Sync(ctx, SyncDeps{
+			Exchange: func(_ context.Context, body []byte) ([]byte, error) {
+				call := exchanges.Add(1)
+				if call == 1 {
+					commandSentAt = time.Now()
+					return []byte(`{"command":{"id":"cmd-1","action":"operation","payload":{"kind":"fake_site","payload":{"action":"status","instance_id":"1"}}}}`), nil
+				}
+				var req struct {
+					Receipt *struct {
+						ID      string          `json:"id"`
+						Success bool            `json:"success"`
+						Result  json.RawMessage `json:"result"`
+					} `json:"receipt"`
+				}
+				if err := json.Unmarshal(body, &req); err == nil && req.Receipt != nil && req.Receipt.ID == "cmd-1" {
+					receiptDelivered <- time.Since(commandSentAt)
+					cancel()
+					return []byte(`{"acknowledged_receipt":"cmd-1"}`), nil
+				}
+				return []byte(`{}`), nil
+			},
+			Maintenance: func(fn func() error) error { return fn() },
+			Operation: func(_ context.Context, _ json.RawMessage) (json.RawMessage, error) {
+				return json.RawMessage(`{"status":"confirmed","running":true}`), nil
+			},
+		})
+	}()
+
+	select {
+	case elapsed := <-receiptDelivered:
+		if elapsed >= 2*time.Second {
+			t.Fatalf("command receipt waited too long (%v); expected immediate delivery", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for immediate command receipt delivery")
+	}
+	<-done
 }

@@ -119,6 +119,7 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 		if err != nil {
 			logging.Failure("xray.sync", "stage", "exchange", "cause", logging.Cause(err), "duration_ms", time.Since(started).Milliseconds(), "retry_in_seconds", 5)
 		}
+		commandCompleted := false
 		if err == nil {
 			var result syncResponse
 			if err := strictjson.Unmarshal(response, &result); err != nil {
@@ -213,6 +214,7 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 						Success bool            `json:"success"`
 						Result  json.RawMessage `json:"result,omitempty"`
 					}{command.ID, err == nil, output}
+					commandCompleted = true
 
 				}
 				if result.Notification != nil {
@@ -241,6 +243,9 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 				}
 
 			}
+		}
+		if commandCompleted && ctx.Err() == nil {
+			continue
 		}
 		timer := time.NewTimer(5 * time.Second)
 		select {
