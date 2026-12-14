@@ -1,16 +1,21 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/sokach7c/shion-agent/internal/logging"
 )
 
 func TestLocalDialFailureAndStaleConfig(t *testing.T) {
@@ -630,5 +635,71 @@ func TestStopCancelsBlockedExternalReader(t *testing.T) {
 	defer m.mu.Unlock()
 	if len(m.queue) != 0 {
 		t.Fatal("cancelled reader committed a sample")
+	}
+}
+
+type syncedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestNoObservationsDoesNotWarnAndClearsPriorFailure(t *testing.T) {
+	previous := slog.Default()
+	var logs syncedBuffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		logging.Recovered("probe.collect.user_inbound")
+		logging.Recovered("probe.collect.xray_inbound")
+	})
+
+	logging.Failure("probe.collect.user_inbound", "error_code", "core_unavailable")
+	if !strings.Contains(logs.String(), "Operation unavailable") {
+		t.Fatalf("expected prior failure warning, got %q", logs.String())
+	}
+
+	m := New(context.Background(), externalReaderFunc(func(_ context.Context, _ string) Snapshot {
+		return Snapshot{At: time.Now().UTC(), Status: "unavailable", Error: "no_observations", Values: map[string][]Point{}}
+	}))
+	t.Cleanup(m.Stop)
+	cfg := testConfig()
+	cfg.Groups["xray"], cfg.UserDetails = true, true
+	if err := m.ApplyConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		m.mu.Lock()
+		u, uOK := m.groupStatus["user_inbound"]
+		x, xOK := m.groupStatus["xray"]
+		m.mu.Unlock()
+		if uOK && xOK && u.Error == "no_observations" && x.Error == "no_observations" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("idle group status not recorded: user=%+v xray=%+v", u, x)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	m.Stop()
+
+	out := logs.String()
+	if strings.Contains(out, "error_code=no_observations") {
+		t.Fatalf("no_observations logged at info/warn level: %s", out)
+	}
+	if !strings.Contains(out, "Operation recovered") {
+		t.Fatalf("prior failure was not recovered on idle transition: %s", out)
 	}
 }

@@ -224,6 +224,10 @@ func (m *Manager) collectLoop(ctx context.Context, cfg Config, group string, per
 				if code != "" {
 					slog.Debug("Probe collection unavailable", "event", "probe.collect."+group, "error_code", code, "revision", cfg.Revision)
 				}
+			} else if (group == "xray_inbound" || group == "user_inbound") && code == "no_observations" {
+				// Running Xray with zero inbounds or zero authorized users is idle, not a collector failure.
+				logging.Recovered("probe.collect." + group)
+				slog.Debug("Probe collection idle", "event", "probe.collect."+group, "error_code", code, "revision", cfg.Revision)
 			} else if code != "" {
 				logging.Failure("probe.collect."+group, "error_code", code, "revision", cfg.Revision)
 			} else {

@@ -136,7 +136,11 @@ func (m *Manager) ReadMetrics(ctx context.Context, group string) probe.Snapshot 
 		result.Status, result.Error = "ok", ""
 	}
 	if running && len(result.Values) == 0 {
-		result.Error = "no_observations"
+		if group == "user_inbound" && !m.policies.Healthy() {
+			result.Error = "ledger_unhealthy"
+		} else {
+			result.Error = "no_observations"
+		}
 	}
 	return result
 }

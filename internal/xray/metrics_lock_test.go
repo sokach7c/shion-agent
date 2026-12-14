@@ -2,9 +2,12 @@ package xray
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/core"
 )
 
 // A publication holding the runtime lock must not stall the probe loop.
@@ -55,5 +58,33 @@ func TestInboundMetricIDsParsedOncePerPublication(t *testing.T) {
 	m.state.Publication = &Publication{Config: "not json"}
 	if _, ok := m.inboundMetricIDs(); ok {
 		t.Fatal("invalid publication accepted")
+	}
+}
+
+func TestReadMetricsEmptyUserInboundDistinguishesLedgerHealth(t *testing.T) {
+	m := New(filepath.Join(t.TempDir(), "state.json"))
+	t.Cleanup(func() { _ = m.Close() })
+	m.mu.Lock()
+	m.instance = new(core.Instance)
+	m.state.Publication = &Publication{Revision: "1"}
+	m.applied = "1"
+	m.mu.Unlock()
+	if got := m.ReadMetrics(context.Background(), "user_inbound"); got.Status != "unavailable" || got.Error != "no_observations" {
+		t.Fatalf("healthy empty user_inbound = %+v, want unavailable/no_observations", got)
+	}
+
+	blocked := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocked, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unhealthy := New(filepath.Join(blocked, "state.json"))
+	t.Cleanup(func() { _ = unhealthy.Close() })
+	unhealthy.mu.Lock()
+	unhealthy.instance = new(core.Instance)
+	unhealthy.state.Publication = &Publication{Revision: "1"}
+	unhealthy.applied = "1"
+	unhealthy.mu.Unlock()
+	if got := unhealthy.ReadMetrics(context.Background(), "user_inbound"); got.Status != "unavailable" || got.Error != "ledger_unhealthy" {
+		t.Fatalf("unhealthy empty user_inbound = %+v, want unavailable/ledger_unhealthy", got)
 	}
 }
