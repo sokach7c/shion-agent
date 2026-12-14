@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -31,11 +30,21 @@ func (category *sourceCategory) load() {
 }
 
 func (m *PolicyManager) RetrySourceGeoIP() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
+	var missing []*sourceCategory
 	for _, category := range m.sourceCategories {
 		if category.matcher == nil {
-			category.load()
+			missing = append(missing, category)
+		}
+	}
+	m.mu.RUnlock()
+	for _, category := range missing {
+		loaded := sourceCategory{token: category.token}
+		loaded.load()
+		if loaded.matcher != nil {
+			m.mu.Lock()
+			category.matcher = loaded.matcher
+			m.mu.Unlock()
 		}
 	}
 }
@@ -90,7 +99,7 @@ type compiledSourceFilter struct {
 }
 
 // ApplyAuthorization validates both sets of filters before changing live state.
-func (m *PolicyManager) compileSourceFilter(f SourceFilter, categories map[string]*sourceCategory) compiledSourceFilter {
+func compileSourceFilter(f SourceFilter, categories, previous map[string]*sourceCategory) compiledSourceFilter {
 	prefixes, _ := ValidateSourceFilter(f)
 	compiled := compiledSourceFilter{mode: f.Mode, prefixes: prefixes}
 	for _, token := range f.Entries {
@@ -99,7 +108,7 @@ func (m *PolicyManager) compileSourceFilter(f SourceFilter, categories map[strin
 		}
 		category := categories[token]
 		if category == nil {
-			category = m.sourceCategories[token]
+			category = previous[token]
 			if category == nil {
 				category = &sourceCategory{token: token}
 				category.load()
@@ -133,31 +142,70 @@ func (f compiledSourceFilter) check(source string) error {
 	return nil
 }
 
-func admitSource(ctx context.Context, tx *sql.Tx, p Policy, source string) error {
-	addr, err := netip.ParseAddr(source)
-	if err != nil {
-		return fmt.Errorf("source IP unavailable")
-	}
-	addr = addr.Unmap()
-	var allowed int
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM source_ips WHERE user_id=? AND inbound_id=? AND address=?)`, p.UserID, p.InboundID, addr.String()).Scan(&allowed); err != nil {
-		return err
-	}
-	if allowed == 1 {
-		return nil
-	}
-	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO source_ips(user_id,inbound_id,address)
- SELECT ?,?,? WHERE (SELECT count(*) FROM source_ips WHERE user_id=? AND inbound_id=?) < ?`, p.UserID, p.InboundID, addr.String(), p.UserID, p.InboundID, p.IPLimit)
+// The ledger has one connection. Keep it until the committed binding is visible
+// in memory, so a concurrent release cannot invalidate the cache too early.
+func (s *Session) bindSource(p Policy, address string, revision uint64) error {
+	m, a := s.manager, s.account
+	conn, err := m.store.db.Conn(s.ctx)
 	if err != nil {
 		return err
 	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return err
+	defer conn.Close()
+	m.mu.RLock()
+	a.mu.Lock()
+	valid := revision == m.revision
+	bound := a.boundIPs
+	a.mu.Unlock()
+	m.mu.RUnlock()
+	if !valid {
+		return fmt.Errorf("authorization changed")
 	}
-	if n == 0 {
-		return fmt.Errorf("source IP limit reached")
+	load := bound == nil
+	if load {
+		rows, err := conn.QueryContext(s.ctx, "SELECT address FROM source_ips WHERE user_id=? AND inbound_id=?", p.UserID, p.InboundID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		bound = map[string]struct{}{}
+		for rows.Next() {
+			var ip string
+			if err := rows.Scan(&ip); err != nil {
+				return err
+			}
+			bound[ip] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
 	}
+	if _, ok := bound[address]; !ok {
+		result, err := conn.ExecContext(s.ctx, `INSERT OR IGNORE INTO source_ips(user_id,inbound_id,address)
+ SELECT ?,?,? WHERE (SELECT count(*) FROM source_ips WHERE user_id=? AND inbound_id=?) < ?`, p.UserID, p.InboundID, address, p.UserID, p.InboundID, p.IPLimit)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("source IP limit reached")
+		}
+	}
+	m.mu.RLock()
+	if revision == m.revision {
+		a.mu.Lock()
+		if load {
+			a.boundIPs = bound
+		}
+		// A release can have invalidated a previously loaded map during the insert.
+		if a.boundIPs != nil {
+			a.boundIPs[address] = struct{}{}
+		}
+		a.mu.Unlock()
+	}
+	m.mu.RUnlock()
 	return nil
 }
 
@@ -176,6 +224,17 @@ func (m *PolicyManager) SourceBindings(ctx context.Context, q SourceRequest) (ma
 	db := m.store.db
 	if q.Action == "release" && len(q.Binding) == 32 {
 		_, err := db.ExecContext(ctx, "DELETE FROM source_ips WHERE user_id=? AND inbound_id=? AND binding=?", q.UserID, q.InboundID, q.Binding)
+		if err == nil {
+			m.mu.RLock()
+			for _, a := range m.lookup {
+				if a.policy.UserID == q.UserID && a.policy.InboundID == q.InboundID {
+					a.mu.Lock()
+					a.boundIPs = nil
+					a.mu.Unlock()
+				}
+			}
+			m.mu.RUnlock()
+		}
 		return map[string]any{"status": "confirmed", "binding": q.Binding}, err
 	}
 	if q.Action != "list" {

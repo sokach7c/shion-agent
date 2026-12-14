@@ -12,10 +12,9 @@ import (
 	"github.com/sokach7c/shion-agent/internal/logging"
 	"github.com/sokach7c/shion-agent/internal/maintenance"
 	"github.com/sokach7c/shion-agent/internal/strictjson"
-	"github.com/sokach7c/shion-agent/internal/xray/policy"
 )
 
-// Exchange uses the Agent's authenticated encrypted transport. Core work runs
+// Exchange uses the Agent's authenticated WebSocket. Core work runs
 // after the transport releases its session lock, independently of heartbeats.
 type Exchange func(context.Context, []byte) ([]byte, error)
 type Maintenance func(func() error) error
@@ -24,9 +23,6 @@ type Maintenance func(func() error) error
 type SyncDeps struct {
 	Exchange    Exchange
 	Maintenance Maintenance
-	Diagnostics func(ctx context.Context, service string, lines int, action, name string) (json.RawMessage, error)
-	// Operation executes managed operations delivered as controller commands.
-	Operation func(context.Context, json.RawMessage) (json.RawMessage, error)
 }
 
 // WakeSync coalesces notifications. The authoritative target and configuration
@@ -42,7 +38,7 @@ func (m *Manager) pullPublication(ctx context.Context, exchange Exchange, desire
 	if _, err := revision(desired.Revision); err != nil {
 		return nil, err
 	}
-	request, _ := json.Marshal(map[string]string{"revision": desired.Revision})
+	request, _ := json.Marshal(map[string]string{"revision": desired.Revision, "encoding": "gzip"})
 	attempt, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	response, err := exchange(attempt, request)
@@ -50,7 +46,10 @@ func (m *Manager) pullPublication(ctx context.Context, exchange Exchange, desire
 		return nil, err
 	}
 	var result struct {
-		Publication *Publication `json:"publication"`
+		Publication *struct {
+			Publication
+			ConfigGzip []byte `json:"config_gzip"`
+		} `json:"publication"`
 	}
 	if err := strictjson.Unmarshal(response, &result); err != nil {
 		return nil, err
@@ -61,43 +60,45 @@ func (m *Manager) pullPublication(ctx context.Context, exchange Exchange, desire
 	if result.Publication.Revision != desired.Revision || result.Publication.Hash != desired.Hash {
 		return nil, fmt.Errorf("configuration digest mismatch")
 	}
-	if err := validate(*result.Publication); err != nil {
+	p := &result.Publication.Publication
+	if result.Publication.ConfigGzip != nil {
+		if p.Config != "" {
+			return nil, fmt.Errorf("ambiguous configuration encoding")
+		}
+		p.Config, err = decompressConfig(result.Publication.ConfigGzip)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := validate(*p); err != nil {
 		return nil, err
 	}
-	return result.Publication, nil
+	return p, nil
 }
 
 // syncResponse is the controller's reply to an Agent sync; every field it sends is declared.
 type syncResponse struct {
-	Geodata            *geodata.Config  `json:"geodata"`
-	LedgerRecovery     *policy.Recovery `json:"ledger_recovery"`
-	AuthorizationError string           `json:"authorization_error"`
+	Geodata            *geodata.Config `json:"geodata"`
+	AuthorizationError string          `json:"authorization_error"`
 	// AuthorizationErrorCode is diagnostic only; the free-form error decides handling.
 	AuthorizationErrorCode string             `json:"authorization_error_code"`
 	Authorization          *Authorization     `json:"authorization"`
-	AcknowledgedReceipt    string             `json:"acknowledged_receipt"`
 	Notification           *PublicationNotice `json:"notification"`
-	Command                *struct {
-		ID          string          `json:"id"`
-		Revision    string          `json:"revision"`
-		Payload     json.RawMessage `json:"payload"`
-		Action      string          `json:"action"`
-		Publication *Publication    `json:"publication"`
-		Service     string          `json:"service"`
-		Lines       int             `json:"lines"`
-		Operation   string          `json:"operation"`
-		Name        string          `json:"name"`
-	} `json:"command"`
+}
+
+func (m *Manager) syncRequest(state Status, usage map[string]any) []byte {
+	payload := map[string]any{"state": state, "usage": usage, "geodata_needed": state.GeodataNeeded}
+	m.mu.Lock()
+	if a := m.state.Authorization; !m.needFullGrant && a != nil && a.Revision != "" {
+		payload["known_authorization_revision"] = a.Revision
+	}
+	m.mu.Unlock()
+	data, _ := json.Marshal(payload)
+	return data
 }
 
 func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
-	exchange, guard, diagnostics := deps.Exchange, deps.Maintenance, deps.Diagnostics
-	var lastCommandID string
-	var receipt *struct {
-		ID      string          `json:"id"`
-		Success bool            `json:"success"`
-		Result  json.RawMessage `json:"result,omitempty"`
-	}
+	exchange, guard := deps.Exchange, deps.Maintenance
 	for ctx.Err() == nil {
 		state := m.Status()
 		if state.Error != "" {
@@ -107,7 +108,7 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 		} else {
 			logging.Recovered("xray.runtime")
 		}
-		request, _ := json.Marshal(map[string]any{"state": state, "receipt": receipt, "usage": m.AuthorizationReport(), "geodata_needed": sortedKinds(m.desiredGeodataKinds())})
+		request := m.syncRequest(state, m.AuthorizationReport())
 		attempt, cancel := context.WithTimeout(ctx, 20*time.Second)
 		started := time.Now()
 		response, err := exchange(attempt, request)
@@ -119,7 +120,6 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 		if err != nil {
 			logging.Failure("xray.sync", "stage", "exchange", "cause", logging.Cause(err), "duration_ms", time.Since(started).Milliseconds(), "retry_in_seconds", 5)
 		}
-		commandCompleted := false
 		if err == nil {
 			var result syncResponse
 			if err := strictjson.Unmarshal(response, &result); err != nil {
@@ -131,13 +131,6 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 						logging.Failure("geodata.config", "cause", logging.Cause(err))
 					} else {
 						logging.Recovered("geodata.config")
-					}
-				}
-				if result.LedgerRecovery != nil {
-					if err := guard(func() error { return m.RecoverLedger(ctx, *result.LedgerRecovery) }); err != nil {
-						logging.Failure("billing.recovery_request", "cause", logging.Cause(err))
-					} else {
-						logging.Recovered("billing.recovery_request")
 					}
 				}
 				if result.AuthorizationError != "" {
@@ -153,11 +146,10 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 					})
 					applyErr := err
 					if errors.Is(err, maintenance.ErrBusy) {
-						grant, _ := json.Marshal(result.Authorization)
-						err = m.ConfirmManagedLease(grant)
+						err = m.ConfirmManagedLease(*result.Authorization)
 					}
 					if err != nil {
-						logging.Failure("authorization.apply", "stage", stage, "cause", logging.Cause(applyErr), "lease_confirmation_cause", logging.Cause(err), "revision", result.Authorization.Revision, "configurations", len(result.Authorization.Configurations), "ledger_healthy", m.policies.Healthy(), "ledger_health", m.policies.HealthReason())
+						logging.Failure("authorization.apply", "stage", stage, "cause", logging.Cause(applyErr), "lease_confirmation_cause", logging.Cause(err), "revision", result.Authorization.Revision, "entries", len(result.Authorization.Entries), "ledger_healthy", m.policies.Healthy(), "ledger_health", m.policies.HealthReason())
 					} else {
 						logging.Recovered("authorization.apply")
 						if result.AuthorizationError == "" {
@@ -167,55 +159,6 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 							slog.Debug("Existing authorization lease confirmed during maintenance", "event", "authorization.lease", "cause", logging.Cause(applyErr))
 						}
 					}
-				}
-				if receipt != nil && result.AcknowledgedReceipt == receipt.ID {
-					receipt = nil
-				}
-				if result.Command != nil && lastCommandID != result.Command.ID {
-					command := result.Command
-					lastCommandID = command.ID
-					commandStarted := time.Now()
-					slog.Debug("Controller operation received", "event", "controller.command", "request_id", command.ID, "action", command.Action)
-					var output json.RawMessage
-					var err error
-					if command.Action == "operation" && deps.Operation != nil {
-						output, err = deps.Operation(ctx, command.Payload)
-					} else {
-						err = guard(func() error {
-							if command.Action == "retire" {
-								state, err := m.RetirePublication(ctx, command.Revision)
-								if err == nil {
-									output, _ = json.Marshal(state)
-								}
-								return err
-							}
-							if command.Action == "logs" {
-								var err error
-								output, err = diagnostics(ctx, command.Service, command.Lines, command.Operation, command.Name)
-								return err
-							}
-							if command.Action == "validate" {
-								if command.Publication == nil {
-									return fmt.Errorf("missing configuration")
-								}
-								return m.Validate(*command.Publication)
-							}
-							_, err := m.Control(ctx, command.Action)
-							return err
-						})
-					}
-					level := slog.LevelDebug
-					if err != nil {
-						level = slog.LevelWarn
-					}
-					slog.Log(ctx, level, "Controller operation completed; receipt queued", "event", "controller.command", "request_id", command.ID, "action", command.Action, "success", err == nil, "cause", logging.Cause(err), "duration_ms", time.Since(commandStarted).Milliseconds())
-					receipt = &struct {
-						ID      string          `json:"id"`
-						Success bool            `json:"success"`
-						Result  json.RawMessage `json:"result,omitempty"`
-					}{command.ID, err == nil, output}
-					commandCompleted = true
-
 				}
 				if result.Notification != nil {
 					if err := m.Notify(*result.Notification); err != nil {
@@ -241,11 +184,7 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 				} else {
 					logging.Recovered("xray.publication")
 				}
-
 			}
-		}
-		if commandCompleted && ctx.Err() == nil {
-			continue
 		}
 		timer := time.NewTimer(5 * time.Second)
 		select {

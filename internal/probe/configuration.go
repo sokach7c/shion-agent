@@ -7,10 +7,9 @@ import (
 )
 
 var provinceCode = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
-var epochID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func validTargets(cfg Config) bool {
-	if len(cfg.Groups) != 4 || cfg.Epoch != nil && !epochID.MatchString(*cfg.Epoch) {
+	if len(cfg.Groups) != 4 {
 		return false
 	}
 	for _, group := range []string{"system", "network", "probe", "xray"} {
@@ -39,7 +38,6 @@ func validTargets(cfg Config) bool {
 }
 func sameSettings(left, right Config) bool {
 	left.RequestID, right.RequestID = "", ""
-	left.Epoch, right.Epoch = nil, nil
 	a, e1 := json.Marshal(left)
 	b, e2 := json.Marshal(right)
 	return e1 == nil && e2 == nil && bytes.Equal(a, b)

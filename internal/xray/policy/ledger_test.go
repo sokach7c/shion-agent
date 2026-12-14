@@ -2,70 +2,19 @@ package policy
 
 import (
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
-
-	"github.com/sokach7c/shion-agent/internal/securechan"
 )
 
-func TestLargeRecoveryAuthorizationAndArchive(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage.db")
-	manager := New(path)
-	recovery := baseline(manager)
-	for index := 1; index < 18000; index++ {
-		usage := recovery.Records[0]
-		usage.UserUUID = fmt.Sprintf("00000000-0000-4000-8000-%012d", index)
-		recovery.Records = append(recovery.Records, usage)
-	}
-	recovery.Total, recovery.Digest = len(recovery.Records), baselineDigest(recovery)
-	chunk := recovery
-	chunk.Records = recovery.Records[:4095]
-	if manager.Recover(chunk) == nil {
-		t.Fatal("short non-final page")
-	}
-	for offset := 0; offset < recovery.Total; offset += 4096 {
-		chunk.Offset, chunk.Records = offset, recovery.Records[offset:min(offset+4096, recovery.Total)]
-		if err := manager.Recover(chunk); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for cycle := range 2 {
-		if cycle > 0 {
-			manager = New(path)
-		}
-		authorize(t, manager, testPolicy())
-		rows := flushUsage(t, manager)
-		body, err := json.Marshal(map[string]any{"type": "xray_sync", "payload": map[string]any{"data": map[string]any{"usage": manager.Report()}}})
-		if err != nil || len(rows) != 1 || rows[0].Billed != 150 || len(body)+securechan.EnvelopeOverhead > 4<<20 {
-			t.Fatal(len(rows), len(body), err)
-		}
-		if cycle > 0 {
-			if err := manager.ApplyAuthorization(nil, nil); err != nil {
-				t.Fatal(err)
-			}
-			if len(flushUsage(t, manager)) != 1 {
-				t.Fatal("unconfirmed revocation lost")
-			}
-			manager.Acknowledge(recovery.Generation, manager.Report()["sequence"].(string))
-			if len(flushUsage(t, manager)) != 0 {
-				t.Fatal("revocation not archived")
-			}
-		}
-		if err := manager.Stop(); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func TestNormalReportFrameBudgetAndStablePaging(t *testing.T) {
+func TestNormalReportFrameBudgetAndActivePriority(t *testing.T) {
 	manager := testManager(t)
-	usage := baseline(manager).Records[0]
+	usage := Usage{InboundID: "2", State: "revoked"}
 	manager.durableMu.Lock()
 	for index := range 18000 {
 		usage.UserUUID = fmt.Sprintf("00000000-0000-4000-8000-%012d", index)
@@ -75,24 +24,19 @@ func TestNormalReportFrameBudgetAndStablePaging(t *testing.T) {
 	manager.durable[key(usage.UserUUID, usage.InboundID)] = usage
 	manager.durableMu.Unlock()
 	rows := manager.Report()["records"].([]Usage)
-	if len(rows) != 4096 || rows[0].UserUUID != "zz-active" || !reflect.DeepEqual(rows, manager.Report()["records"]) {
-		t.Fatal("unstable report page")
+	if len(rows) != 4096 || rows[0].UserUUID != "zz-active" || reflect.DeepEqual(rows, manager.Report()["records"]) {
+		t.Fatal("report failed to rotate history")
 	}
 	body, err := json.Marshal(map[string]any{"type": "xray_sync", "payload": map[string]any{"data": map[string]any{"usage": manager.Report()}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, err := securechan.DeriveSession(make([]byte, 32), make([]byte, 32), make([]byte, 32), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frame, err := session.Encrypt(body)
-	if err != nil || len(frame) > 4<<20 {
-		t.Fatal(len(frame), err)
+	if len(body) > 4<<20 {
+		t.Fatal(len(body))
 	}
 }
 
-func TestAcknowledgedPageAdvancesWithMaximumActiveAccounts(t *testing.T) {
+func TestReportRotatesWithMaximumActiveAccounts(t *testing.T) {
 	manager := testManager(t)
 	policies := make([]Policy, 1024)
 	for batch := range 5 {
@@ -107,16 +51,32 @@ func TestAcknowledgedPageAdvancesWithMaximumActiveAccounts(t *testing.T) {
 		}
 	}
 	first := flushUsage(t, manager)
-	report := manager.Report()
-	manager.Acknowledge(report["generation"].(string), report["sequence"].(string))
 	second := flushUsage(t, manager)
 	seen := map[string]bool{}
 	for _, usage := range append(first, second...) {
 		seen[usage.UserUUID] = true
 	}
-	if len(first) != 4096 || len(second) != 2048 || len(seen) != 5*len(policies) {
+	if len(first) != 4096 || len(second) != 4096 || len(seen) != 5*len(policies) {
 		t.Fatal("accounts missing from report", len(first), len(second), len(seen))
 	}
+}
+
+func TestWriterReopensAfterTransientStartupFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	owner := New(path)
+	retry := New(path)
+	defer retry.Stop()
+	if retry.Healthy() || retry.Report()["storage_error"] != true {
+		t.Fatal("concurrent database owner was ignored")
+	}
+	if err := owner.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry.flush(); err != nil || !retry.Healthy() {
+		t.Fatal("writer failed to reopen", err)
+	}
+	authorize(t, retry, testPolicy())
+	flushUsage(t, retry)
 }
 
 func TestFinalCommitFailureRetainsDirtyUsage(t *testing.T) {
@@ -128,22 +88,81 @@ func TestFinalCommitFailureRetainsDirtyUsage(t *testing.T) {
 	if manager.Stop() == nil || manager.Stop() == nil || !manager.accounts["test-user:2"].dirty {
 		t.Fatal("lost commit fault or dirty usage")
 	}
-	faulted := testManager(t)
-	faulted.fault.Store(true)
-	if faulted.Stop() == nil {
-		t.Fatal("silent fault")
+}
+
+func TestBaselineRestoresAndRaisesCounters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	if err := os.WriteFile(path, []byte("corrupted database"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := New(path)
+	defer m.Stop()
+	p := testPolicy()
+	p.BaselinePeriodStart = time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond).Format(time.RFC3339Nano)
+	p.BaselineUplink, p.BaselineDownlink, p.BaselineBilled = 80, 40, 150
+	authorize(t, m, p)
+	session := openSession(t, m, p)
+	if err := session.Charge(5, true); err != nil {
+		t.Fatal(err)
+	}
+	p.BaselineDownlink = 48
+	authorize(t, m, p)
+	got := flushUsage(t, m)[0]
+	if got.Uplink != 85 || got.Downlink != 48 || got.Billed != 155 || got.PeriodStart.Format(time.RFC3339Nano) != p.BaselinePeriodStart {
+		t.Fatal(got)
+	}
+	p.ResetSequence, p.BaselineBilled, p.BaselineUplink, p.BaselineDownlink = "22", 1, 1, 0
+	authorize(t, m, p)
+	if got = flushUsage(t, m)[0]; got.Billed != 1 || got.Uplink != 1 || got.Downlink != 0 {
+		t.Fatal(got)
 	}
 }
 
-func TestRecoveredFutureResetDayChangesWithoutCounterLoss(t *testing.T) {
-	manager := testManager(t)
-	recovery := baseline(manager)
-	now := time.Now().UTC()
-	recovery.Records[0].NextReset = nextMonthly(now, 15)
-	if err := manager.Recover(recovery); err != nil {
-		t.Fatal(err)
+func TestTrafficBaselineBlocksAfterReinstall(t *testing.T) {
+	m := testManager(t)
+	day := time.Now().Unix() / 86400
+	policy := ClientTrafficPolicy{Limit: 100, Percent: 80, ResetDay: 1, CountMode: CountOneWay, BaselineDays: TrafficDays{day: {Rx: 75, Tx: 70}}}
+	m.SetClientTraffic(policy)
+	if !m.allowClientTraffic() {
+		t.Fatal("one-way usage incorrectly summed")
 	}
+	addTraffic(m, 10, 0)
+	policy.BaselineDays[day] = DayTraffic{Rx: 70, Tx: 73}
+	m.SetClientTraffic(policy)
+	flushUsage(t, m)
+	if m.allowClientTraffic() || m.Report()["client_traffic_days"].(TrafficDays)[day] != (DayTraffic{Rx: 85, Tx: 73}) {
+		t.Fatal(m.Report())
+	}
+}
+
+func TestBaselineAheadOfAgentAtMonthlyBoundary(t *testing.T) {
+	now := time.Date(2026, 1, 31, 23, 59, 59, 0, time.UTC)
+	wantNext := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, skew := range []time.Duration{time.Second, 2 * time.Second} {
+		start := now.Add(skew)
+		a := newAccount(Usage{})
+		a.policy = testPolicy()
+		a.policy.MonthlyReset = true
+		a.policy.BaselinePeriodStart = start.Format(time.RFC3339Nano)
+		a.policy.BaselineBilled = 150
+		a.alignBaseline(now)
+		if !a.usage.PeriodStart.Equal(start) || !a.usage.NextReset.Equal(wantNext) {
+			t.Fatalf("skew %s: unexpected monthly period %+v", skew, a.usage)
+		}
+		a.advance(start)
+		if a.usage.Billed != 150 {
+			t.Fatalf("skew %s: baseline reset when agent reached midnight", skew)
+		}
+	}
+}
+
+func TestBaselineMonthlyBoundaryAndResetDayChange(t *testing.T) {
+	manager := testManager(t)
+	now := time.Now().UTC()
 	grant := testPolicy()
+	grant.BaselinePeriodStart = now.Add(-time.Hour).Format(time.RFC3339Nano)
+	grant.BaselineNextReset = nextMonthly(now, 15).Format(time.RFC3339Nano)
+	grant.BaselineBilled = 150
 	grant.MonthlyReset = true
 	authorize(t, manager, grant)
 	usage := flushUsage(t, manager)[0]
@@ -151,14 +170,16 @@ func TestRecoveredFutureResetDayChangesWithoutCounterLoss(t *testing.T) {
 		t.Fatal(usage)
 	}
 	offline := testManager(t)
-	prior := baseline(offline)
-	prior.Records[0].PeriodStart = now.AddDate(0, -3, 0)
-	prior.Records[0].NextReset = now.AddDate(0, -2, 0)
-	if err := offline.Recover(prior); err != nil {
+	grant.BaselinePeriodStart = now.AddDate(0, -3, 0).Format(time.RFC3339Nano)
+	grant.BaselineNextReset = now.AddDate(0, -2, 0).Format(time.RFC3339Nano)
+	authorize(t, offline, grant)
+	authorize(t, offline, grant)
+	session := openSession(t, offline, grant)
+	if err := session.Charge(3, true); err != nil {
 		t.Fatal(err)
 	}
 	authorize(t, offline, grant)
-	if reset := flushUsage(t, offline)[0]; reset.Billed != 0 || reset.Remainder != 0 || !reset.NextReset.Equal(nextMonthly(now, 1)) {
+	if reset := flushUsage(t, offline)[0]; reset.Billed != 3 || !reset.NextReset.Equal(nextMonthly(now, 1)) {
 		t.Fatal(reset)
 	}
 	for _, year := range []int{2024, 2025} {
@@ -171,27 +192,30 @@ func TestRecoveredFutureResetDayChangesWithoutCounterLoss(t *testing.T) {
 	}
 }
 
-func TestLegacySQLiteTrafficUpgrade(t *testing.T) {
+func TestSQLiteUpgradePreservesCountersAndSourceBindings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
-	manager := New(path)
-	manager.Stop()
 	database, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	day := time.Now().Unix() / 86400
-	if _, err = database.Exec(`ALTER TABLE usage_accounts DROP COLUMN archived; PRAGMA user_version=1; UPDATE ledger_meta SET sequence=9, traffic_days=?`, fmt.Sprintf(`{"%d":{"bytes":"123"}}`, day)); err != nil {
+	_, err = database.Exec(fmt.Sprintf(`PRAGMA application_id=%d; PRAGMA user_version=2;
+        CREATE TABLE ledger_meta(traffic_days TEXT);
+        INSERT INTO ledger_meta VALUES ('{"%d":{"rx":"45","tx":"23"}}');
+        CREATE TABLE usage_accounts(user_uuid,inbound_id,uplink,downlink,billed_bytes,period_start,next_reset,reset_sequence,connections,state);
+        INSERT INTO usage_accounts VALUES('test-user','2',3,4,7,'2025-01-01T00:00:00Z','0001-01-01T00:00:00Z','0',0,'active');
+        %s INSERT INTO source_ips(user_id, inbound_id,address) VALUES ('1','2','192.0.2.1');`, ledgerApplicationID, day, sourceSchema))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err = database.Close(); err != nil {
-		t.Fatal(err)
-	}
+	database.Close()
 	for range 2 {
-		upgraded := New(path)
-		report := upgraded.Report()
-		upgraded.Stop()
-		if report["sequence"] != "10" || report["storage_error"] != false || report["client_traffic_days"].(TrafficDays)[day].Legacy != 123 {
-			t.Fatal(report)
+		m := New(path)
+		report := m.Report()
+		result, err := m.SourceBindings(t.Context(), SourceRequest{Action: "list", UserID: "1", InboundID: "2"})
+		m.Stop()
+		if err != nil || result["count"] != 1 || report["storage_error"] != false || report["client_traffic_days"].(TrafficDays)[day].Rx != 45 || report["records"].([]Usage)[0].Billed != 7 {
+			t.Fatal(report, result, err)
 		}
 	}
 }
@@ -206,6 +230,11 @@ func TestSamplingFailureAndFinalFlush(t *testing.T) {
 	if manager.allowClientTraffic() || manager.Report()["client_traffic_sample_error"] != true {
 		t.Fatal("empty sample admitted")
 	}
+	manager.SetClientTraffic(ClientTrafficPolicy{ResetDay: 1})
+	if !manager.allowClientTraffic() {
+		t.Fatal("sampling failure blocked unlimited traffic")
+	}
+	manager.SetClientTraffic(ClientTrafficPolicy{Limit: 1000, ResetDay: 1, Percent: 100})
 	manager.traffic.mu.Lock()
 	manager.traffic.read = func() (map[string][2]uint64, error) { return nil, os.ErrPermission }
 	manager.traffic.mu.Unlock()
@@ -223,60 +252,12 @@ func TestSamplingFailureAndFinalFlush(t *testing.T) {
 	}
 }
 
-func TestRecoveryChunksAreAtomicAndRestartable(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage.db")
-	manager := New(path)
-	t.Cleanup(func() { manager.Stop() })
-	recovery := baseline(manager)
-	for index := 1; index < 4097; index++ {
-		usage := recovery.Records[0]
-		usage.UserUUID = fmt.Sprintf("user-%d", index)
-		recovery.Records = append(recovery.Records, usage)
-	}
-	recovery.Total = len(recovery.Records)
-	recovery.Digest = baselineDigest(recovery)
-	first, last := recovery, recovery
-	first.Records = recovery.Records[:4096]
-	last.Offset, last.Records = 4096, recovery.Records[4096:]
-	if manager.Recover(last) == nil {
-		t.Fatal("accepted missing first chunk")
-	}
-	if err := manager.Recover(first); err != nil {
-		t.Fatal(err)
-	}
-	if manager.Report()["recovery_cursor"] != 4096 || manager.Report()["sequence"] != "1" {
-		t.Fatal("partial commit")
-	}
-	last.Records[0].Billed++
-	if manager.Recover(last) == nil || manager.Report()["sequence"] != "1" {
-		t.Fatal("accepted corrupt baseline")
-	}
-	last.Records[0].Billed--
-	if err := manager.Recover(first); err != nil {
-		t.Fatal(err)
-	}
-	if err := manager.Recover(last); err != nil {
-		t.Fatal(err)
-	}
-	manager.Stop()
-	reopened := New(path)
-	t.Cleanup(func() { reopened.Stop() })
-	report := reopened.Report()
-	if report["sequence"] != "100" || report["recovery_digest"] != recovery.Digest || len(report["records"].([]Usage)) != 0 || len(reopened.durable) != 4097 {
-		t.Fatal("baseline not durable")
-	}
-}
-
 func TestSQLiteLedgerPersistsAcrossRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
 	m := New(path)
 	t.Cleanup(func() { m.Stop() })
 	initial := m.Report()
-	generation := initial["generation"].(string)
-	if bytes, err := hex.DecodeString(generation); err != nil || len(bytes) != 16 {
-		t.Fatal("invalid generation", generation, err)
-	}
-	if initial["sequence"] != "1" || initial["storage_error"] != false || initial["ledger_protocol"] != 1 || len(initial["records"].([]Usage)) != 0 {
+	if initial["storage_error"] != false || initial["ledger_protocol"] != 1 || len(initial["records"].([]Usage)) != 0 {
 		t.Fatal(initial)
 	}
 	p := testPolicy()
@@ -290,9 +271,8 @@ func TestSQLiteLedgerPersistsAcrossRestart(t *testing.T) {
 	}
 	addTraffic(m, 100, 50)
 	rows := flushUsage(t, m)
-	sequence := reportSequence(t, m)
-	if sequence <= 1 || len(rows) != 1 || rows[0].Uplink != 100 || rows[0].Downlink != 50 || rows[0].Billed != 150 || rows[0].Connections != 1 {
-		t.Fatal(sequence, rows)
+	if len(rows) != 1 || rows[0].Uplink != 100 || rows[0].Downlink != 50 || rows[0].Billed != 150 || rows[0].Connections != 1 {
+		t.Fatal(rows)
 	}
 	rows[0].Uplink = 999 // Report must not expose the stored usage row for mutation.
 	if m.Report()["records"].([]Usage)[0].Uplink != 100 {
@@ -302,16 +282,12 @@ func TestSQLiteLedgerPersistsAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	addTraffic(m, 25, 0)
-	if reportSequence(t, m) != sequence || m.Report()["records"].([]Usage)[0].Uplink != 100 {
+	if m.Report()["records"].([]Usage)[0].Uplink != 100 {
 		t.Fatal("report exposed uncommitted usage")
 	}
-	s.Close()
+	s.Finish()
 	m.Stop() // Shutdown, not a test-only flush, must persist the final bytes.
 	committed := m.Report()
-	finalSequence := reportSequence(t, m)
-	if finalSequence <= sequence {
-		t.Fatal("shutdown did not advance sequence")
-	}
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) < 16 || string(raw[:16]) != "SQLite format 3\x00" {
 		t.Fatal("not a SQLite ledger", err)
@@ -319,7 +295,7 @@ func TestSQLiteLedgerPersistsAcrossRestart(t *testing.T) {
 	reopened := New(path)
 	t.Cleanup(func() { reopened.Stop() })
 	report := reopened.Report()
-	if !reopened.Healthy() || report["generation"] != generation || reportSequence(t, reopened) != finalSequence {
+	if !reopened.Healthy() {
 		t.Fatal(report)
 	}
 	if !reflect.DeepEqual(report["records"], committed["records"]) || !reflect.DeepEqual(report["client_traffic_days"], committed["client_traffic_days"]) {
@@ -333,102 +309,66 @@ func TestSQLiteLedgerPersistsAcrossRestart(t *testing.T) {
 		t.Fatal("ledger restored an authorization lease")
 	}
 	authorize(t, reopened, p)
-	openSession(t, reopened, p).Close()
+	openSession(t, reopened, p).Finish()
 	flushUsage(t, reopened)
-	if reportSequence(t, reopened) <= finalSequence {
-		t.Fatal("reopened sequence did not advance")
-	}
-	stable := reportSequence(t, reopened)
-	flushUsage(t, reopened)
-	if reportSequence(t, reopened) != stable {
-		t.Fatal("unchanged snapshot advanced sequence")
-	}
 }
 
-func baseline(m *PolicyManager) Recovery {
-	return Recovery{ID: "42", Generation: m.Report()["generation"].(string), Sequence: 100, Stopped: true,
-		Traffic: TrafficDays{time.Now().Unix() / 86400: {Rx: 200, Tx: 50}},
-		Records: []Usage{{UserUUID: "test-user", InboundID: "2", Uplink: 80, Downlink: 40, Billed: 150, Remainder: 5000, PeriodStart: time.Now().UTC().Add(-time.Hour), ResetSequence: "7", State: "revoked"}},
-	}
-}
-func TestControllerBaselineDigest(t *testing.T) {
-	recovery := baseline(testManager(t))
-	recovery.Generation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	recovery.Traffic = TrafficDays{20000: {Rx: 200, Tx: 50, Legacy: 123}}
-	recovery.Records[0].PeriodStart = time.Date(2026, 1, 1, 0, 0, 0, 123000000, time.UTC)
-	if got := baselineDigest(recovery); got != "1c88c03bc2655578accb849df0eb8eb9fa0f095b94e84ad72e85aaaeb927339b" {
-		t.Fatal(got)
-	}
+func TestWriterRetriesWithoutDisconnecting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := testManager(t)
+		p := testPolicy()
+		authorize(t, m, p)
+		s := openSession(t, m, p)
+		if err := s.Charge(20, true); err != nil {
+			t.Fatal(err)
+		}
+		// Let several real writer ticks fail, including the former 15-second cutoff.
+		if _, err := m.store.db.Exec(`CREATE TEMP TRIGGER fail_write BEFORE INSERT ON usage_accounts BEGIN SELECT RAISE(ABORT,'temporary'); END`); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+		if m.Report()["storage_error"] != true || len(m.Report()["records"].([]Usage)) != 0 || !s.account.dirty || s.ctx.Err() != nil {
+			t.Fatal("transient failure blocked active user")
+		}
+		if _, err := m.store.db.Exec(`DROP TRIGGER fail_write`); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Charge(30, false); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		rows := m.Report()["records"].([]Usage)
+		if len(rows) != 1 || rows[0].Billed != 50 || rows[0].Connections != 1 || s.ctx.Err() != nil {
+			t.Fatal(rows)
+		}
+		if err := m.Stop(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
-func TestRecoverFreshLedgerPersistsAtomicBaseline(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage.db")
-	m := New(path)
-	t.Cleanup(func() { m.Stop() })
-	r := baseline(m)
-	if err := m.Recover(r); err != nil {
+func TestRevokedUsageSurvivesReauthorization(t *testing.T) {
+	m := testManager(t)
+	p, q := testPolicy(), testPolicy()
+	q.UserUUID, q.Email, q.UserID = "other", "shion:other", "2"
+	if err := m.ApplyAuthorization([]Policy{p, q}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Recover(r); err != nil {
-		t.Fatal("identical recovery was not idempotent", err)
+	m.SetLease(time.Now().Add(time.Hour))
+	s := openSession(t, m, p)
+	if err := s.Charge(7, true); err != nil {
+		t.Fatal(err)
 	}
-	report := m.Report()
-	if report["generation"] != r.Generation || report["sequence"] != "100" || report["recovery_id"] != r.ID || !m.RecoveredStopped() || !m.MatchesLedger(r.Generation, r.ID) {
-		t.Fatal(report)
+	s.Finish()
+	authorize(t, m, q)
+	if len(m.Observations()) != 2 || len(m.Observations()) != 1 {
+		t.Fatal("terminal observation must be emitted once")
 	}
-	if !reflect.DeepEqual(report["records"], r.Records) || !reflect.DeepEqual(report["client_traffic_days"], r.Traffic) {
-		t.Fatal("baseline counters changed", report)
-	}
-	if !m.LeaseExpired() {
-		t.Fatal("recovery renewed the lease")
-	}
-	conflict := r
-	conflict.Stopped = false
-	if err := m.Recover(conflict); err == nil {
-		t.Fatal("changed recovery accepted")
-	}
-	m.Stop()
-	reopened := New(path)
-	t.Cleanup(func() { reopened.Stop() })
-	if !reopened.Healthy() || !reopened.RecoveredStopped() || !reopened.MatchesLedger(r.Generation, r.ID) || !reflect.DeepEqual(reopened.Report(), report) {
-		t.Fatal("baseline did not persist", reopened.Report())
-	}
-	if err := reopened.Recover(r); err != nil {
-		t.Fatal("recovery receipt lost after reopen", err)
-	}
-}
-func TestRecoverRejectsNonFreshLedger(t *testing.T) {
-	for _, kind := range []string{"authorized", "used", "live lease", "generation mismatch"} {
-		t.Run(kind, func(t *testing.T) {
-			m := testManager(t)
-			r := baseline(m)
-			p := testPolicy()
-			switch kind {
-			case "authorized":
-				if err := m.ApplyAuthorization([]Policy{p}, nil); err != nil {
-					t.Fatal(err)
-				}
-			case "used":
-				authorize(t, m, p)
-				s := openSession(t, m, p)
-				if err := s.Charge(1, true); err != nil {
-					t.Fatal(err)
-				}
-				s.Close()
-				flushUsage(t, m)
-				m.SetLease(time.Time{})
-			case "live lease":
-				m.SetLease(time.Now().Add(time.Hour))
-			case "generation mismatch":
-				r.Generation = "00000000000000000000000000000000"
-			}
-			before := m.Report()
-			if err := m.Recover(r); err == nil {
-				t.Fatal("non-fresh recovery accepted")
-			}
-			if !reflect.DeepEqual(m.Report(), before) || m.RecoveredStopped() {
-				t.Fatal("rejected recovery changed ledger")
-			}
-		})
+	flushUsage(t, m)
+	authorize(t, m, p)
+	if row := flushUsage(t, m)[0]; row.Billed != 7 {
+		t.Fatal("lost usage", row)
 	}
 }

@@ -22,16 +22,11 @@ type job struct {
 // unconfirmed is the receipt of an operation whose outcome is unknown.
 var unconfirmed = json.RawMessage(`{"status":"unknown","error_code":"operation_unconfirmed"}`)
 
-func isFailureReceipt(raw json.RawMessage) bool {
-	var body struct {
-		Status string `json:"status"`
-	}
-	return json.Unmarshal(raw, &body) == nil && (body.Status == "failed" || body.Status == "unknown")
-}
-
-// Dispatch acknowledges long operations quickly; durable receipts remain authoritative.
-// Only running and unread finished jobs are held in memory.
+// Dispatch returns the live result in the same RPC except for certificate jobs.
 func (s *Service) Dispatch(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	op, err := s.parse(raw)
 	if err != nil {
 		return nil, requestError{err}
@@ -40,20 +35,32 @@ func (s *Service) Dispatch(ctx context.Context, raw json.RawMessage) (json.RawMe
 		return s.execute(ctx, op)
 	}
 	s.jobsMu.Lock()
-	if existing := s.jobs[op.key]; existing != nil {
+	if op.mutating && (s.closing || s.deps.Gate == nil || s.deps.Root == nil || s.deps.Root.Err() != nil) {
+		s.jobsMu.Unlock()
+		return nil, fmt.Errorf("maintenance unavailable")
+	}
+	if op.mutating && op.kind != "certificate" {
+		s.work.Add(1)
+		s.jobsMu.Unlock()
+		defer s.work.Done()
+		release, err := s.deps.Gate.Acquire()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return s.execute(ctx, op)
+	}
+	if existing := s.jobs[op.id]; existing != nil {
 		if op.mutating && existing.digest != op.digest {
 			s.jobsMu.Unlock()
 			return nil, fmt.Errorf("operation conflict")
 		}
 		result := existing.result
 		if result != nil {
-			delete(s.jobs, op.key)
+			delete(s.jobs, op.id)
 		}
 		s.jobsMu.Unlock()
 		if result != nil {
-			if (op.liveReceipt || op.kind == "fake_site" && op.mutating) && !isFailureReceipt(result) {
-				return s.execute(ctx, op)
-			}
 			return result, nil
 		}
 		return running()
@@ -63,9 +70,6 @@ func (s *Service) Dispatch(ctx context.Context, raw json.RawMessage) (json.RawMe
 		return s.execute(ctx, op)
 	}
 	defer s.jobsMu.Unlock()
-	if s.closing || s.deps.Gate == nil || s.deps.Root == nil || s.deps.Root.Err() != nil {
-		return nil, fmt.Errorf("maintenance unavailable")
-	}
 	if len(s.jobs) >= maxJobs {
 		for key, entry := range s.jobs {
 			if entry.result != nil {
@@ -77,10 +81,10 @@ func (s *Service) Dispatch(ctx context.Context, raw json.RawMessage) (json.RawMe
 		}
 	}
 	entry := &job{digest: op.digest}
-	s.jobs[op.key] = entry
+	s.jobs[op.id] = entry
 	s.work.Add(1)
 	if err := s.deps.Gate.Begin(func() { s.runJob(op, entry) }); err != nil {
-		delete(s.jobs, op.key)
+		delete(s.jobs, op.id)
 		s.work.Done()
 		return nil, err
 	}

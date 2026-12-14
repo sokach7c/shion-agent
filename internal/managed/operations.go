@@ -16,7 +16,7 @@ import (
 	"github.com/sokach7c/shion-agent/internal/tools"
 )
 
-// request is the envelope shared by RPC and outbound command delivery.
+// request combines the operation from the RPC route with its JSON payload.
 type request struct {
 	Kind    string          `json:"kind"`
 	Payload json.RawMessage `json:"payload"`
@@ -25,14 +25,9 @@ type request struct {
 // operation is a controller request parsed once by its kind.
 type operation struct {
 	kind, action, id string
-	// key identifies the job; digest detects a different request reusing it.
-	key    string
-	digest [32]byte
-	// mutating operations run in the background under the maintenance gate and
-	// are answered by receipt; receipt queries consult finished jobs first.
-	// liveReceipt falls through to live observation for non-failure cached results
-	// so reconcile never sees stale pre-change state.
-	mutating, receipt, liveReceipt bool
+	// Only certificate jobs cache receipts and reject conflicting request digests.
+	digest            [32]byte
+	mutating, receipt bool
 	// concurrent operations do not wait behind other operations.
 	concurrent bool
 	run        func(context.Context) (any, error)
@@ -70,9 +65,6 @@ func (s *Service) parse(raw json.RawMessage) (operation, error) {
 		return operation{}, err
 	}
 	op.kind = q.Kind
-	if op.key == "" {
-		op.key = q.Kind + ":" + op.id
-	}
 	if (op.mutating || op.receipt) && !validID.MatchString(op.id) {
 		return operation{}, fmt.Errorf("invalid operation ID")
 	}
@@ -104,20 +96,12 @@ func parseGeodata(s *Service, raw, payload json.RawMessage) (operation, error) {
 
 func parseFakeSite(s *Service, _, payload json.RawMessage) (operation, error) {
 	var p fakeRequest
-	if strictjson.Unmarshal(payload, &p) != nil || s.FakeSite == nil || !validID.MatchString(p.InstanceID) || !slices.Contains([]string{"status", "receipt", "deploy", "configure", "start", "stop", "remove"}, p.Action) {
+	if strictjson.Unmarshal(payload, &p) != nil || s.FakeSite == nil || !validID.MatchString(p.InstanceID) || !slices.Contains([]string{"status", "deploy", "configure", "start", "stop", "remove"}, p.Action) {
 		return operation{}, fmt.Errorf("invalid website request")
 	}
-	// Status observes live state without waiting behind long downloads or other
-	// managed operations; receipt checks in-flight/failed jobs first, then live state.
-	observation := p.Action == "status" || p.Action == "receipt"
 	return operation{
-		action: p.Action, id: p.ID, key: "fake_site:" + p.ID + ":" + p.InstanceID,
-		digest:      sha256.Sum256([]byte(fakeRequestDigest(p))),
-		mutating:    !observation,
-		receipt:     p.Action == "receipt",
-		liveReceipt: p.Action == "receipt",
-		concurrent:  p.Action == "status",
-		run:         func(ctx context.Context) (any, error) { return s.FakeSite.operation(ctx, p) },
+		action: p.Action, id: p.ID, mutating: p.Action != "status",
+		run: func(ctx context.Context) (any, error) { return s.FakeSite.operation(ctx, p) },
 	}, nil
 }
 
@@ -132,26 +116,24 @@ func parseCertificate(s *Service, raw, payload json.RawMessage) (operation, erro
 	}, nil
 }
 
-func parseCertificateReceipt(s *Service, raw, payload json.RawMessage) (operation, error) {
+func parseCertificateReceipt(s *Service, _, payload json.RawMessage) (operation, error) {
 	var p actionRequest
 	if strictjson.Unmarshal(payload, &p) != nil {
 		return operation{}, fmt.Errorf("invalid receipt request")
 	}
 	return operation{
-		action: "receipt", id: p.ID, key: "certificate:" + p.ID, digest: sha256.Sum256(raw), receipt: true,
+		action: "receipt", id: p.ID, receipt: true,
 		run: func(context.Context) (any, error) { return s.Certificates.Receipt(p.ID) },
 	}, nil
 }
 
-func parseWarp(s *Service, raw, payload json.RawMessage) (operation, error) {
+func parseWarp(s *Service, _, payload json.RawMessage) (operation, error) {
 	var p warpRequest
-	if strictjson.Unmarshal(payload, &p) != nil || !validID.MatchString(p.ID) || len(p.License) > 512 || !slices.Contains([]string{"status", "receipt", "register", "refresh", "license", "unregister"}, p.Action) {
+	if strictjson.Unmarshal(payload, &p) != nil || !validID.MatchString(p.ID) || len(p.License) > 512 || !slices.Contains([]string{"status", "register", "refresh", "license", "unregister"}, p.Action) {
 		return operation{}, fmt.Errorf("invalid WARP request")
 	}
-	mutating := p.Action == "register" || p.Action == "refresh" || p.Action == "license" || p.Action == "unregister"
 	return operation{
-		action: p.Action, id: p.ID, digest: sha256.Sum256(raw), mutating: mutating,
-		receipt: p.Action == "receipt", liveReceipt: p.Action == "receipt",
+		action: p.Action, id: p.ID, mutating: p.Action != "status",
 		run: func(ctx context.Context) (any, error) { return s.warpOperation(ctx, p) },
 	}, nil
 }

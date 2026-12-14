@@ -72,7 +72,7 @@ func (e *Manager) restoreRuntime(cfg *conf.Config) error {
 	injectPolicyDispatcher(pb)
 	return e.startInstance(cfg, pb)
 }
-func (e *Manager) applyConfig(ctx context.Context, candidate *conf.Config, pb *core.Config) (rebuilt bool, err error) {
+func (e *Manager) applyConfig(ctx context.Context, candidate *conf.Config, pb *core.Config) (method string, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			logging.Panic("xray.panic", "summary", logging.PanicSummary(recovered))
@@ -80,81 +80,76 @@ func (e *Manager) applyConfig(ctx context.Context, candidate *conf.Config, pb *c
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return "", err
 	}
 	if e.instance == nil {
-		return false, e.startInstance(candidate, pb)
+		return "restart", e.startInstance(candidate, pb)
 	}
-	if requiresRestart(e.runtimeConfig, candidate) {
+	previous := e.runtimeConfig
+	var keptOut map[string]bool
+	if previous != nil {
+		keptOut = unchangedHandlers(previous.OutboundConfigs, candidate.OutboundConfigs, func(c conf.OutboundDetourConfig) string { return c.Tag })
+	}
+	if requiresRestart(previous, candidate, keptOut) {
 		slog.Debug("Core rebuild required: global configuration, default outbound or ordering changed", "event", "xray.diff")
 		if err := e.closeInstance(); err != nil {
-			return false, err
+			return "", err
 		}
-		return true, e.startInstance(candidate, pb)
+		return "restart", e.startInstance(candidate, pb)
 	}
 	slog.Debug("Applying handler differences", "event", "xray.diff", "inbounds", len(candidate.InboundConfigs), "outbounds", len(candidate.OutboundConfigs))
+	keptIn := unchangedHandlers(previous.InboundConfigs, candidate.InboundConfigs, func(c conf.InboundDetourConfig) string { return c.Tag })
+	if len(keptIn) == len(previous.InboundConfigs) && len(keptIn) == len(candidate.InboundConfigs) && len(keptOut) == len(previous.OutboundConfigs) && len(keptOut) == len(candidate.OutboundConfigs) {
+		return "noop", nil
+	}
 	e.resetMetricEpoch()
-	previous := e.runtimeConfig
 	for _, inbound := range previous.InboundConfigs {
-		found := false
-		for _, next := range candidate.InboundConfigs {
-			if inbound.Tag == next.Tag && reflect.DeepEqual(inbound, next) {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !keptIn[inbound.Tag] {
 			if err := e.removeInbound(ctx, inbound.Tag); err != nil {
-				return false, logging.Stage("remove_inbound", err)
+				return "", logging.Stage("remove_inbound", err)
 			}
 		}
 	}
 	for i, inbound := range candidate.InboundConfigs {
-		found := false
-		for _, old := range previous.InboundConfigs {
-			if inbound.Tag == old.Tag && reflect.DeepEqual(inbound, old) {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !keptIn[inbound.Tag] {
 			if err := e.addInbound(ctx, pb.Inbound[i]); err != nil {
-				return false, logging.Stage(fmt.Sprintf("add_inbound_%d", i), err)
+				return "", logging.Stage(fmt.Sprintf("add_inbound_%d", i), err)
 			}
 		}
 	}
 	for _, outbound := range previous.OutboundConfigs {
-		found := false
-		for _, next := range candidate.OutboundConfigs {
-			if outbound.Tag == next.Tag && reflect.DeepEqual(outbound, next) {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !keptOut[outbound.Tag] {
 			if err := e.removeOutbound(ctx, outbound.Tag); err != nil {
-				return false, logging.Stage("remove_outbound", err)
+				return "", logging.Stage("remove_outbound", err)
 			}
 		}
 	}
 	for i, outbound := range candidate.OutboundConfigs {
-		found := false
-		for _, old := range previous.OutboundConfigs {
-			if outbound.Tag == old.Tag && reflect.DeepEqual(outbound, old) {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !keptOut[outbound.Tag] {
 			if err := e.addOutbound(ctx, pb.Outbound[i]); err != nil {
-				return false, logging.Stage(fmt.Sprintf("add_outbound_%d", i), err)
+				return "", logging.Stage(fmt.Sprintf("add_outbound_%d", i), err)
 			}
 		}
 	}
-	return false, nil
+	return "hot_update", nil
 }
 
-func requiresRestart(previous, candidate *conf.Config) bool {
+func unchangedHandlers[T any](old, next []T, tag func(T) string) map[string]bool {
+	byTag := make(map[string]*T, len(old))
+	for i := range old {
+		byTag[tag(old[i])] = &old[i]
+	}
+	kept := make(map[string]bool, len(next))
+	for i := range next {
+		name := tag(next[i])
+		if prev := byTag[name]; prev != nil && reflect.DeepEqual(*prev, next[i]) {
+			kept[name] = true
+		}
+	}
+	return kept
+}
+
+func requiresRestart(previous, candidate *conf.Config, kept map[string]bool) bool {
 	if previous == nil {
 		return true
 	}
@@ -169,27 +164,17 @@ func requiresRestart(previous, candidate *conf.Config) bool {
 	if len(previous.OutboundConfigs) == 0 || len(candidate.OutboundConfigs) == 0 {
 		return !reflect.DeepEqual(previous.OutboundConfigs, candidate.OutboundConfigs)
 	}
-	if !reflect.DeepEqual(previous.OutboundConfigs[0], candidate.OutboundConfigs[0]) {
+	if previous.OutboundConfigs[0].Tag != candidate.OutboundConfigs[0].Tag || !kept[previous.OutboundConfigs[0].Tag] {
 		return true
 	}
-	var expected []string
+	expected := make([]string, 0, len(candidate.OutboundConfigs))
 	for _, old := range previous.OutboundConfigs {
-		for _, next := range candidate.OutboundConfigs {
-			if old.Tag == next.Tag && reflect.DeepEqual(old, next) {
-				expected = append(expected, old.Tag)
-				break
-			}
+		if kept[old.Tag] {
+			expected = append(expected, old.Tag)
 		}
 	}
 	for _, next := range candidate.OutboundConfigs {
-		found := false
-		for _, old := range previous.OutboundConfigs {
-			if next.Tag == old.Tag && reflect.DeepEqual(next, old) {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !kept[next.Tag] {
 			expected = append(expected, next.Tag)
 		}
 	}

@@ -1,4 +1,4 @@
-// Package api serves the Agent management endpoints shared by HTTP Pull and WS RPC.
+// Package api serves the Agent management endpoints over in-process WebSocket RPC.
 package api
 
 import (
@@ -22,7 +22,7 @@ type Deps struct {
 	SystemInfo func() map[string]any
 	// XrayLogStatus reports which Xray logs are currently being written.
 	XrayLogStatus func() map[string]bool
-	// Routes are the domain endpoints (Xray, operations, probe) mounted beside the Agent's own.
+	// Routes are the domain endpoints (Xray, operations) mounted beside the Agent's own.
 	Routes []httpapi.Route
 	// Restart drains every service and re-executes the Agent binary.
 	Restart func()

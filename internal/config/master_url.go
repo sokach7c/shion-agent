@@ -29,5 +29,5 @@ func ChangeMasterURL(path, target, migration, expected string) error {
 	return updateFields(path, map[string]string{"master_url": target, "master_migration_id": migration}, expected)
 }
 func MasterStatus(c *Config) map[string]any {
-	return map[string]any{"digest": URLDigest(c.MasterURL), "boot_id": BootID, "migration_id": c.MigrationID, "mode": c.ConnectionMode}
+	return map[string]any{"digest": URLDigest(c.MasterURL), "boot_id": BootID, "migration_id": c.MigrationID}
 }

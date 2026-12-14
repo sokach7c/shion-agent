@@ -2,6 +2,8 @@ package geodata
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -34,6 +36,7 @@ func checkedURL(raw string) (*url.URL, error) {
 // Pin each connection to its DNS results, including internal and local sources.
 // No environment proxy or URL credentials; redirects retain URL and TLS checks.
 type downloadResult struct {
+	Hash         string
 	NotModified  bool
 	ETag         string
 	LastModified string
@@ -134,13 +137,15 @@ func download(ctx context.Context, raw string, file *os.File, etag, modified str
 	if encoding := response.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
 		return result, failure("compressed_response")
 	}
-	n, err := io.Copy(file, io.LimitReader(response.Body, maxBytes+1))
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, maxBytes+1))
 	if err != nil {
 		return result, logging.Stage("write_download", err)
 	}
 	if n == 0 || n > maxBytes {
 		return result, failure("size_limit")
 	}
+	result.Hash = hex.EncodeToString(hash.Sum(nil))
 	if err = file.Sync(); err != nil {
 		return result, logging.Stage("persist_download", err)
 	}

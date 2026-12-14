@@ -52,6 +52,7 @@ func TestManagementRoutesAndValidationContract(t *testing.T) {
 	for _, route := range []struct{ method, path string }{
 		{"GET", "/api/v1/health"}, {"GET", "/api/v1/agent/nics"}, {"POST", "/api/v1/agent/port"}, {"POST", "/api/v1/agent/uninstall"},
 		{"POST", "/api/v1/xray/managed"}, {"POST", "/api/v1/xray/geodata"}, {"GET", "/api/v1/log"}, {"POST", "/api/v1/logs/files"},
+		{"GET", "/api/v1/xray/authorization"}, {"POST", "/api/v1/xray/authorization"}, {"POST", "/api/v1/xray/notify"}, {"POST", "/api/v1/xray/retire"},
 	} {
 		if response := call(route.method, route.path, `{}`, true); response.Code != 404 && response.Code != 405 {
 			t.Errorf("old route remains: %s %s -> %d", route.method, route.path, response.Code)
@@ -89,5 +90,41 @@ func TestManagementRoutesAndValidationContract(t *testing.T) {
 	response = call("POST", "/api/v1/operations/lease", `{}`, true)
 	if response.Code != 404 {
 		t.Fatal("lease operation still exists")
+	}
+}
+
+func TestMigrationProbeRequiresBearerDigestAndExactSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		ok     bool
+	}{
+		{"accepted", 200, `{"ok":true}`, true},
+		{"declined", 200, `{"ok":false}`, false},
+		{"unauthorized", 401, `{"ok":true}`, false},
+		{"redirect", 307, `{"ok":true}`, false},
+		{"unknown field", 200, `{"ok":true,"unexpected":true}`, false},
+		{"trailing data", 200, `{"ok":true}{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.RequestURI() != "/prefix/api/v1/remote/master-probe" || r.Header.Get("Authorization") != "Bearer test-token" {
+					t.Error("unexpected migration request")
+				}
+				var payload map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || len(payload) != 1 || payload["target_digest"] != config.URLDigest("https://"+r.Host+"/prefix") {
+					t.Error("unexpected probe payload")
+				}
+				w.Header().Set("Location", "/unexpected")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			ok, err := probeMaster(t.Context(), server.Client().Transport, server.URL+"/prefix", "test-token")
+			if err != nil || ok != tc.ok {
+				t.Fatal(ok, err)
+			}
+		})
 	}
 }

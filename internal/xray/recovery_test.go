@@ -1,51 +1,20 @@
 package xray
 
 import (
-	"bytes"
 	"encoding/json"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/sokach7c/shion-agent/internal/xray/policy"
 )
 
 func TestCloseAlwaysReturnsLedgerFault(t *testing.T) {
-	manager := New(filepath.Join(t.TempDir(), "state.json"))
-	manager.policies.RequireLedger()
+	path := filepath.Join(t.TempDir(), "state.json")
+	owner := New(path)
+	defer owner.Close()
+	manager := New(path)
 	if manager.Close() == nil || manager.Close() == nil {
 		t.Fatal("shutdown concealed ledger fault")
-	}
-}
-
-func TestRetirementClearsNoticeAndPending(t *testing.T) {
-	manager := pendingManager(t, "applying")
-	if err := manager.Notify(PublicationNotice{Revision: "43", Hash: publicationFor("43", `{}`).Hash}); err != nil {
-		t.Fatal(err)
-	}
-	state, err := manager.RetirePublication(t.Context(), "43")
-	if err != nil || manager.nextNotice() != nil || state.State == "applying" || state.PublicationStage != "retired" {
-		t.Fatal(state, err)
-	}
-	data, err := os.ReadFile(manager.path)
-	var stored snapshot
-	if err != nil || json.Unmarshal(data, &stored) != nil || stored.Pending != nil || stored.Retired != "43" {
-		t.Fatal(stored, err)
-	}
-}
-
-func TestLedgerHTTPStagingIsNotDurable(t *testing.T) {
-	manager := New(filepath.Join(t.TempDir(), "state.json"))
-	defer manager.Close()
-	chunk := policy.Recovery{Generation: manager.policies.Report()["generation"].(string), ID: "4", Sequence: 2, Total: 4097, Digest: string(bytes.Repeat([]byte("a"), 64)), Records: make([]policy.Usage, 4096)}
-	data, _ := json.Marshal(chunk)
-	response := httptest.NewRecorder()
-	manager.handleLedgerRecovery(response, httptest.NewRequest("POST", "/", bytes.NewReader(data)))
-	var receipt map[string]bool
-	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &receipt) != nil || receipt["persisted"] || !receipt["staged"] || manager.policies.Report()["sequence"] != "1" {
-		t.Fatal(response.Code, response.Body)
 	}
 }
 

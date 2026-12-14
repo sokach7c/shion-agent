@@ -79,7 +79,7 @@ func TestFailureDiagnosisPersistsAndClears(t *testing.T) {
 		t.Fatalf("snapshot: %+v", saved)
 	}
 	p := publicationFor("42", `{}`)
-	p.Authorization = &Authorization{Revision: "43", OfflineTolerance: 60, LedgerGeneration: m.policies.Report()["generation"].(string), Configurations: map[string][]AuthorizedInbound{"42": {}}}
+	p.Authorization = &Authorization{Revision: "43", OfflineTolerance: 60, Entries: []AuthorizedInbound{}}
 	state, err = m.Apply(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)

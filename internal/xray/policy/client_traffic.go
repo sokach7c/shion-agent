@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"math/big"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,9 +21,8 @@ type TrafficDays map[int64]DayTraffic
 
 // DayTraffic is one UTC day of host interface traffic, split by direction.
 type DayTraffic struct {
-	Rx     int64 `json:"rx,string"`
-	Tx     int64 `json:"tx,string"`
-	Legacy int64 `json:"legacy,string,omitempty"`
+	Rx int64 `json:"rx,string"`
+	Tx int64 `json:"tx,string"`
 }
 
 const (
@@ -30,24 +31,24 @@ const (
 )
 
 type ClientTrafficPolicy struct {
-	Limit     int64  `json:"limit_bytes,string"`
-	Percent   int32  `json:"block_percent"`
-	ResetDay  int    `json:"reset_day"`
-	CountMode string `json:"count_mode,omitempty"`
+	BaselineDays TrafficDays `json:"baseline_days"`
+	Limit        int64       `json:"limit_bytes,string"`
+	Percent      int32       `json:"block_percent"`
+	ResetDay     int         `json:"reset_day"`
+	CountMode    string      `json:"count_mode,omitempty"`
 }
 
 func (p ClientTrafficPolicy) Validate() error {
-	if p.ResetDay < 1 || p.ResetDay > 31 || p.Percent < 0 || p.Limit < 0 || p.Percent > 0 && p.Limit == 0 ||
+	if !p.BaselineDays.valid() || p.ResetDay < 1 || p.ResetDay > 31 || p.Percent < 0 || p.Limit < 0 || p.Percent > 0 && p.Limit == 0 ||
 		p.CountMode != "" && p.CountMode != CountOneWay && p.CountMode != CountTwoWay {
 		return fmt.Errorf("invalid client traffic policy")
 	}
 	return nil
 }
 
-// clientTraffic accounts host network interface counters (not Xray payload) per
-// UTC day. Counting starts once an authorization supplies a policy so a
-// recovered baseline stays identical until the controller confirms it.
+// clientTraffic accounts host network interface counters (not Xray payload) per UTC day.
 type clientTraffic struct {
+	decision    atomic.Pointer[trafficDecision]
 	mu          sync.Mutex
 	policy      ClientTrafficPolicy
 	days        TrafficDays
@@ -99,13 +100,20 @@ func interfaceCounters() (map[string][2]uint64, error) {
 // recreated device) restarted from zero.
 func (t *clientTraffic) sample(now time.Time) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	read := t.read
+	t.mu.Unlock()
 	if read == nil {
 		read = interfaceCounters
 	}
 	counters, err := read()
-	t.sampleError = err != nil || len(counters) == 0
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	defer t.publishLocked(now)
+	failed := err != nil || len(counters) == 0
+	if failed && !t.sampleError {
+		slog.Warn("Interface traffic sample unavailable", "event", "billing.sample")
+	}
+	t.sampleError = failed
 	if t.sampleError {
 		return
 	}
@@ -167,7 +175,7 @@ func (t *clientTraffic) addLocked(now time.Time, rx, tx uint64) {
 		return
 	}
 	current := t.days[day]
-	t.days[day] = DayTraffic{Rx: addCount(current.Rx, rx), Tx: addCount(current.Tx, tx), Legacy: current.Legacy}
+	t.days[day] = DayTraffic{Rx: addCount(current.Rx, rx), Tx: addCount(current.Tx, tx)}
 }
 
 func (t *clientTraffic) snapshotLocked() TrafficDays {
@@ -181,30 +189,54 @@ func (t *clientTraffic) snapshotLocked() TrafficDays {
 func (m *PolicyManager) SetClientTraffic(p ClientTrafficPolicy) {
 	m.traffic.mu.Lock()
 	defer m.traffic.mu.Unlock()
+	now := time.Now()
+	today := now.Unix() / 86400
+	m.traffic.addLocked(now, 0, 0)
+	for day, baseline := range p.BaselineDays {
+		if day > today || day <= today-31 {
+			continue
+		}
+		local := m.traffic.days[day]
+		m.traffic.days[day] = DayTraffic{Rx: max(local.Rx, baseline.Rx), Tx: max(local.Tx, baseline.Tx)}
+	}
 	m.traffic.policy = p
+	m.traffic.publishLocked(now)
+}
+
+type trafficDecision struct {
+	enabled, allowed, resetTomorrow bool
+	day                             int64
 }
 
 func (m *PolicyManager) allowClientTraffic() bool {
-	t := &m.traffic
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	p := t.policy
-	if p.Percent == 0 {
+	d := m.traffic.decision.Load()
+	if !d.enabled {
 		return true
 	}
-	if t.sampleError || !m.Healthy() {
-		return false
+	// The next sample may arrive a few seconds after the monthly boundary.
+	return (d.allowed || d.resetTomorrow && time.Now().Unix()/86400 > d.day) && m.Healthy()
+}
+
+// The sampler refreshes the UTC cycle even on days with no traffic.
+func (t *clientTraffic) publishLocked(now time.Time) {
+	d := &trafficDecision{day: now.Unix() / 86400, enabled: t.policy.Percent != 0}
+	d.allowed = !d.enabled || !t.sampleError && t.withinLimit(now.UTC())
+	if !d.allowed && !t.sampleError {
+		d.resetTomorrow = nextMonthly(now.UTC(), t.policy.ResetDay).Unix()/86400 == d.day+1
 	}
-	now := time.Now().UTC()
+	t.decision.Store(d)
+}
+
+func (t *clientTraffic) withinLimit(now time.Time) bool {
+	p := t.policy
 	next := nextMonthly(now, p.ResetDay)
 	last := time.Date(next.Year(), next.Month(), 0, 0, 0, 0, 0, time.UTC)
 	start := time.Date(last.Year(), last.Month(), min(p.ResetDay, last.Day()), 0, 0, 0, 0, time.UTC).Unix() / 86400
-	var rx, tx, legacy, value big.Int
+	var rx, tx, value big.Int
 	for d, count := range t.days {
 		if d >= start && d <= now.Unix()/86400 {
 			rx.Add(&rx, value.SetInt64(count.Rx))
 			tx.Add(&tx, value.SetInt64(count.Tx))
-			legacy.Add(&legacy, value.SetInt64(count.Legacy))
 		}
 	}
 	used := new(big.Int)
@@ -217,7 +249,7 @@ func (m *PolicyManager) allowClientTraffic() bool {
 	} else {
 		used.Add(&rx, &tx)
 	}
-	used.Add(used, &legacy).Mul(used, value.SetInt64(100))
+	used.Mul(used, value.SetInt64(100))
 	limit := big.NewInt(p.Limit)
 	limit.Mul(limit, value.SetInt64(int64(p.Percent)))
 	return used.Cmp(limit) <= 0
@@ -228,7 +260,7 @@ func (days TrafficDays) valid() bool {
 		return false
 	}
 	for d, v := range days {
-		if d < 0 || d > 2932896 || v.Rx < 0 || v.Tx < 0 || v.Legacy < 0 {
+		if d < 0 || d > 2932896 || v.Rx < 0 || v.Tx < 0 {
 			return false
 		}
 	}

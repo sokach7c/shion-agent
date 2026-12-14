@@ -98,17 +98,15 @@ func (m *Manager) desiredGeodataKindsLocked() map[string]bool {
 	}
 	if a := m.state.Authorization; a != nil {
 		isGeoIP := func(rule string) bool { return strings.HasPrefix(rule, "geoip:") }
-		for _, entries := range a.Configurations {
-			for _, entry := range entries {
-				if slices.ContainsFunc(entry.IPFilter.Entries, isGeoIP) {
+		for _, entry := range a.Entries {
+			if slices.ContainsFunc(entry.IPFilter.Entries, isGeoIP) {
+				kinds["geoip"] = true
+				return kinds
+			}
+			for _, policy := range entry.Policies {
+				if slices.ContainsFunc(policy.IPFilter.Entries, isGeoIP) {
 					kinds["geoip"] = true
 					return kinds
-				}
-				for _, policy := range entry.Policies {
-					if slices.ContainsFunc(policy.IPFilter.Entries, isGeoIP) {
-						kinds["geoip"] = true
-						return kinds
-					}
 				}
 			}
 		}

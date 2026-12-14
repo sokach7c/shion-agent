@@ -75,7 +75,7 @@ sudo shion-agent uninstall                                                      
 - **安全通道**：采用 `securechan-v1` 与 `Authorization: Shion-Proof`。WebSocket / HTTP 推送握手只接受绑定双方临时公钥与通道的签名 v2；HTTP 推送另将 `instance_id` 和 `machine_id` 的摘要绑定到接入证明、签名和加密上下文，按方向与业务路由认证，响应关联请求序号。仅在验证加密消息后首次绑定机器。新旧 HTTP 推送不互通，须配套升级；滚动升级时可先切换至 WebSocket 或 Pull。Pull 所有 `X-Encrypted: 1` 请求（含 GET 与空体 POST）均强制校验加密信封；`User-Agent` 不参与鉴权。
 - **在线升级**：只接受与当前账本 schema 版本相同的已验签程序。替换前保留同目录 `.previous` 备份及 `.upgrade-pending` 标记；新进程通过账本、运行态和监听初始化检查后确认。执行失败、启动失败或 90 秒内未确认会回滚，超时退出后由服务管理器重启。
 - **配置发布与自愈**：不可变版本发布校验 `revision` 与 SHA-256 摘要；中断的 `applying` 与 `unknown` 发布支持在启动 `Load()` 与实时 `Notify()` 自愈核对。优雅重启在 `syscall.Exec` 前有序停止服务并 flush SQLite 账本。
-- **授权与账本**：SQLite WAL 账本每 5 秒批量提交（单一 schema，无旧格式迁移），账本丢失由代次校验识别，支持重装后的代次/基线恢复握手；离线租约遵循主控下发的 `offline_action`（`stop` / `keep_running`，默认 `stop`）。
+- **授权与账本**：SQLite WAL 每 5 秒批量提交账户和网卡日用量。启动时自动升级 v1/v2 账本，首次完整授权同步主控的用量基线。默认离线继续运行（`keep_running`），可配置超时停核（`stop`）。
 - **按需 GEO**：仅在 Xray 配置或授权策略实际引用 `geoip:` / `geosite:` 时向主控拉取配置、下载 DAT 并开启自动更新；无引用时不自动下载。
 - **探针、公网 IP 与运维**：探针（probe v5）由主控开关与周期控制；公网 IPv4/IPv6 独立后台探测并按指数退避（上限 1 小时）持续重试；证书、GEO 回退、WARP 与 FakeSite 统一经 `/api/v1/operations/{kind}` 执行，回执按 Snowflake ID 降序保留最新 50 条并持久化 `retired` 水位。
 - **代拉订阅**：`subscription_fetch` 操作按主控下发的链接与 UA（固定 mihomo）拉取订阅，只连接公网地址（每次连接校验 DNS 结果，重定向最多 5 次且不降级为 HTTP），超时上限 30 秒、正文上限 10 MiB，同时最多 2 个；正文 gzip+base64 返回，只带回订阅流量与命名相关响应头，日志只记录域名。

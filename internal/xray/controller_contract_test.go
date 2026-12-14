@@ -72,7 +72,7 @@ func TestControllerKernelContract(t *testing.T) {
 	if muxCount != 2 {
 		t.Fatalf("expected both VLESS and VMess mux fixtures, got %d", muxCount)
 	}
-	_, denied, _, _, err := overlayAuthorization(canonical, "", nil)
+	_, denied, _, _, err := overlayAuthorization(canonical, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

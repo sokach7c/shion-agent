@@ -2,6 +2,8 @@ package geodata
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -335,5 +337,33 @@ func TestCanonicalSourceAndCdnSwitchPreservesVerifiedCache(t *testing.T) {
 	m.mu.Unlock()
 	if internal.ETag != "" || internal.LastModified != "" || internal.FetchHash != "" {
 		t.Fatalf("stale proxy validators were not cleared on CDN switch: %+v", internal)
+	}
+}
+
+func TestStreamedDATValidationAndDigest(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "geoip-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := append(append([]byte{}, testDAT...), 0x0a, 4, 0x0a, 2, 'U', 'S')
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(data) }))
+	defer server.Close()
+	downloaded, err := download(t.Context(), server.URL, file, "", "")
+	file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.New()
+	codes, err := categories(file.Name(), "geoip", hash)
+	if err != nil || !codes["CN"] || !codes["US"] || downloaded.Hash != hex.EncodeToString(hash.Sum(nil)) {
+		t.Fatal(codes, err)
+	}
+	for _, bad := range [][]byte{data[:len(data)-1], append(data, 0x80), append(data, testDAT...)} {
+		if err := os.WriteFile(file.Name(), bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := categories(file.Name(), "geoip", nil); err == nil {
+			t.Fatal("accepted invalid DAT")
+		}
 	}
 }

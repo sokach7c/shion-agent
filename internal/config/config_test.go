@@ -1,20 +1,35 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestURLBoundaryAndDefaults(t *testing.T) {
-	for _, value := range []string{"http://user:pass@example.org", "http://example.org?x=1", "http://example.org#x", "ftp://example.org", "http://example.org:0", "http://example.org:65536", "http://example.org/\n"} {
+	for _, value := range []string{"http://example.org", "https://user:pass@example.org", "https://example.org?x=1", "https://example.org#x", "ftp://example.org", "https://example.org:0", "https://example.org:65536", "https://example.org/\n"} {
 		if ValidMasterURL(value) {
 			t.Fatal("accepted", value)
 		}
 	}
-	cfg := &Config{MasterPublicKey: "invalid"}
-	cfg.ApplyDefaults()
-	if cfg.Validate() == nil {
-		t.Fatal("invalid key accepted")
+	path := filepath.Join(t.TempDir(), "config.yml")
+	data := `master_url: https://master.test/shion
+token: example
+connection_mode: pull
+listen_port: invalid
+master_public_key: obsolete
+hide_port_on_ws: true
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if cfg.ListenPort != DefaultListenPort || cfg.HidePortOnWS == nil || !*cfg.HidePortOnWS {
-		t.Fatal(cfg)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ApplyDefaults()
+	if cfg.Validate() != nil || cfg.Token != "example" || cfg.MasterURL != "https://master.test/shion" {
+		t.Fatal("old configuration rejected")
 	}
 }
 

@@ -35,7 +35,6 @@ type fakeState struct {
 	Digest          string     `json:"digest"`
 	OperationID     string     `json:"operation_id"`
 	OperationDigest string     `json:"operation_digest,omitempty"`
-	DownloadFailed  string     `json:"download_failed,omitempty"`
 }
 type fakeSnapshot struct {
 	state   fakeState
@@ -110,21 +109,6 @@ func snapshotResult(status string, snap fakeSnapshot) map[string]any {
 		"access":        snap.state.Access,
 		"https_running": snap.running && snap.state.Access.HTTPS,
 	}
-}
-
-func (f *FakeSite) statusResult() (map[string]any, error) {
-	if snap := f.snap.Load(); snap != nil {
-		if snap.broken {
-			return nil, fmt.Errorf("fake site state unavailable")
-		}
-		return snapshotResult("confirmed", *snap), nil
-	}
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if f.broken {
-		return nil, fmt.Errorf("fake site state unavailable")
-	}
-	return f.result("confirmed"), nil
 }
 
 func (f *FakeSite) open() error {
@@ -310,15 +294,6 @@ func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot f
 	if f.broken {
 		return nil, fmt.Errorf("fake site state unavailable")
 	}
-	if q.Action == "receipt" && q.ID != "" && q.ID == f.state.DownloadFailed {
-		return map[string]any{"status": "failed", "operation_id": q.ID, "error_code": "website_download_failed"}, nil
-	}
-	if q.Action == "receipt" && (q.ID == "" || q.ID != f.state.OperationID) {
-		return f.result("unknown"), nil
-	}
-	if q.Action == "status" || q.Action == "receipt" {
-		return f.result("confirmed"), nil
-	}
 	if !validID.MatchString(q.ID) {
 		return nil, fmt.Errorf("invalid operation ID")
 	}
@@ -370,10 +345,6 @@ func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot f
 	if err != nil {
 		slog.Warn("Website operation failed", "event", "fake_site.operation", "operation_id", q.ID, "instance_id", q.InstanceID, "action", logging.Label(q.Action), "cause", logging.Cause(err))
 		if errors.Is(err, errWebsiteDownload) {
-			f.state.DownloadFailed = q.ID
-			if err := writeJSON(filepath.Join(f.dir, "fake-site.json"), f.state); err != nil {
-				return nil, err
-			}
 			return map[string]any{"status": "failed", "operation_id": q.ID, "error_code": "website_download_failed"}, nil
 		}
 		result = f.result("failed")
@@ -383,7 +354,7 @@ func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot f
 		result["error_code"] = "fake_site_operation_failed"
 	} else {
 		if q.Action != "deploy" {
-			f.state.OperationID, f.state.OperationDigest, f.state.DownloadFailed = q.ID, fakeRequestDigest(q), ""
+			f.state.OperationID, f.state.OperationDigest = q.ID, fakeRequestDigest(q)
 			err = writeJSON(filepath.Join(f.dir, "fake-site.json"), f.state)
 		}
 		if err != nil {
@@ -605,7 +576,7 @@ func (f *FakeSite) deploy(ctx context.Context, q fakeRequest) error {
 	}
 	oldState := f.state
 	f.state.Digest = q.Digest
-	f.state.OperationID, f.state.OperationDigest, f.state.DownloadFailed = q.ID, fakeRequestDigest(q), ""
+	f.state.OperationID, f.state.OperationDigest = q.ID, fakeRequestDigest(q)
 	if err = writeJSON(filepath.Join(f.dir, "fake-site.json"), f.state); err != nil {
 		f.state = oldState
 		f.broken = true

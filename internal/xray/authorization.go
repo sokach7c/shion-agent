@@ -3,12 +3,16 @@ package xray
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -19,17 +23,14 @@ import (
 	"github.com/xtls/xray-core/infra/conf"
 )
 
-// Authorization is one policy revision with overlays for the controller target
-// and the Agent's confirmed cache/runtime. Every overlay uses current grants.
+// Authorization applies to matching listeners across publication changes.
 type Authorization struct {
-	LedgerAck        string                         `json:"ledger_ack,omitempty"`
-	ClientTraffic    *limiter.ClientTrafficPolicy   `json:"client_traffic,omitempty"`
-	LedgerGeneration string                         `json:"ledger_generation,omitempty"`
-	LedgerRecoveryID string                         `json:"ledger_recovery_id,omitempty"`
-	OfflineTolerance int                            `json:"offline_tolerance_seconds"`
-	OfflineAction    string                         `json:"offline_action,omitempty"`
-	Revision         string                         `json:"revision"`
-	Configurations   map[string][]AuthorizedInbound `json:"configurations"`
+	LeaseOnly        bool                         `json:"lease_only,omitempty"`
+	ClientTraffic    *limiter.ClientTrafficPolicy `json:"client_traffic,omitempty"`
+	OfflineTolerance int                          `json:"offline_tolerance_seconds"`
+	OfflineAction    string                       `json:"offline_action,omitempty"`
+	Revision         string                       `json:"revision"`
+	Entries          []AuthorizedInbound          `json:"entries"`
 }
 
 // optionalString reads an optional JSON string: absent or null is "", any other type is an error.
@@ -43,14 +44,6 @@ func optionalString(raw json.RawMessage) (string, error) {
 
 func validOfflineAction(action string) bool {
 	return action == "" || action == "stop" || action == "keep_running"
-}
-
-func (a *Authorization) entriesFor(revision string) ([]AuthorizedInbound, bool) {
-	if a == nil {
-		return nil, false
-	}
-	entries, ok := a.Configurations[revision]
-	return entries, ok
 }
 
 type AuthorizedInbound struct {
@@ -104,11 +97,19 @@ func guardedProtocol(protocol string) bool {
 	return protocol == "vless" || protocol == "vmess" || protocol == "trojan" || protocol == "hysteria" || protocol == "shadowsocks" || accountProtocol(protocol)
 }
 
+// A process-local secret makes the denied credential stable across rebuilds
+// without keeping an unbounded cache of old listener tags.
+var denyKey = func() [32]byte {
+	var key [32]byte
+	rand.Read(key[:])
+	return key
+}()
+
 // overlayAuthorization patches only guarded inbound credentials on the canonical
 // JSON document instead of marshaling *conf.Config back out, so Xray structs with
 // non-omitempty json.RawMessage fields (such as REALITY target/dest or XHTTP/KCP
 // options) are never corrupted on round-trip.
-func overlayAuthorization(base []byte, baseRevision string, authorization *Authorization) ([]byte, *conf.Config, []limiter.Policy, []limiter.InboundGuard, error) {
+func overlayAuthorization(base []byte, authorization *Authorization) ([]byte, *conf.Config, []limiter.Policy, []limiter.InboundGuard, error) {
 	if len(base) == 0 {
 		return nil, nil, nil, nil, fmt.Errorf("base configuration unavailable")
 	}
@@ -124,12 +125,8 @@ func overlayAuthorization(base []byte, baseRevision string, authorization *Autho
 	}
 	entries := map[string]AuthorizedInbound{}
 	if authorization != nil {
-		selected, ok := authorization.entriesFor(baseRevision)
-		if !ok {
-			return nil, nil, nil, nil, fmt.Errorf("authorization for publication unavailable")
-		}
-		for _, entry := range selected {
-			if _, exists := entries[entry.Tag]; exists {
+		for _, entry := range authorization.Entries {
+			if _, exists := entries[entry.Tag]; exists || entry.Tag == "" {
 				return nil, nil, nil, nil, fmt.Errorf("duplicate authorization tag")
 			}
 			entries[entry.Tag] = entry
@@ -143,13 +140,14 @@ func overlayAuthorization(base []byte, baseRevision string, authorization *Autho
 		if err := errors.Join(tagErr, protocolErr); err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("invalid inbound tag or protocol: %w", err)
 		}
-		switch protocol {
-		case "vless", "vmess", "trojan", "hysteria", "shadowsocks", "http", "mixed", "socks":
-		default:
+		if !guardedProtocol(protocol) {
 			continue
 		}
-		entry, managed := entries[tag]
-		managed = managed && entry.Protocol == protocol
+		entry := entries[tag]
+		managed := entry.Protocol == protocol
+		if !managed {
+			entry = AuthorizedInbound{}
+		}
 		settings := map[string]json.RawMessage{}
 		if rawSettings := bytes.TrimSpace(inbound["settings"]); len(rawSettings) > 0 && !bytes.Equal(rawSettings, []byte("null")) {
 			if err := json.Unmarshal(rawSettings, &settings); err != nil {
@@ -163,7 +161,6 @@ func overlayAuthorization(base []byte, baseRevision string, authorization *Autho
 		// All supported listeners require controller authorization, including restored base caches.
 		// Never copy credentials or anonymous access from the base configuration.
 		kept := make([]json.RawMessage, 0)
-		guarded := guardedProtocol(protocol)
 		route := false
 		if managed {
 			var err error
@@ -172,9 +169,7 @@ func overlayAuthorization(base []byte, baseRevision string, authorization *Autho
 				return nil, nil, nil, nil, err
 			}
 		}
-		if guarded {
-			guards = append(guards, limiter.InboundGuard{Tag: tag, Route: route, IPFilter: entry.IPFilter})
-		}
+		guards = append(guards, limiter.InboundGuard{Tag: tag, Route: route, IPFilter: entry.IPFilter})
 		var method string
 		if protocol == "shadowsocks" {
 			var err error
@@ -219,11 +214,11 @@ func overlayAuthorization(base []byte, baseRevision string, authorization *Autho
 		// HTTP empty accounts enable anonymous access, while SS2022 empty clients
 		// select the single-user implementation. A denied sentinel keeps the
 		// authenticated/multi-user mode without creating a usable credential.
-		if guarded && len(kept) == 0 && (accountProtocol(protocol) || protocol == "shadowsocks") {
-			secret := make([]byte, 32)
-			if _, err := rand.Read(secret); err != nil {
-				return nil, nil, nil, nil, err
-			}
+		if len(kept) == 0 && (accountProtocol(protocol) || protocol == "shadowsocks") {
+			mac := hmac.New(sha256.New, denyKey[:])
+			label, _ := json.Marshal([3]string{tag, protocol, method})
+			mac.Write(label)
+			secret := mac.Sum(nil)
 			deny := map[string]string{"email": "shion:deny"}
 			if accountProtocol(protocol) {
 				deny = map[string]string{"user": "shion-deny", "pass": base64.RawURLEncoding.EncodeToString(secret), "email": "shion-deny"}
@@ -240,7 +235,7 @@ func overlayAuthorization(base []byte, baseRevision string, authorization *Autho
 			value, _ := json.Marshal(deny)
 			kept = append(kept, value)
 		}
-		if accountProtocol(protocol) && guarded {
+		if accountProtocol(protocol) {
 			settings["auth"] = json.RawMessage(`"password"`)
 		}
 		var err error
@@ -270,15 +265,16 @@ func overlayAuthorization(base []byte, baseRevision string, authorization *Autho
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	candidate, err := ParseConfig(raw)
-	return raw, candidate, policies, guards, err
+	var candidate conf.Config
+	err = json.Unmarshal(raw, &candidate)
+	return raw, &candidate, policies, guards, err
 }
 
 // stageAuthorization runs under the owner lock. Revocations update the policy
 // gate before listener updates, so runtime rollback cannot undo a revocation.
-func (m *Manager) stageAuthorization(a Authorization) error {
-	if !m.policies.MatchesLedger(a.LedgerGeneration, a.LedgerRecoveryID) {
-		return fmt.Errorf("authorization ledger mismatch")
+func (m *Manager) stageAuthorization(a Authorization, prepared *authorizedConfig) error {
+	if a.LeaseOnly {
+		return fmt.Errorf("cannot stage a lease without full authorization")
 	}
 	if !m.policies.Healthy() {
 		return fmt.Errorf("ledger not healthy")
@@ -299,51 +295,49 @@ func (m *Manager) stageAuthorization(a Authorization) error {
 			return fmt.Errorf("stale authorization")
 		}
 	}
-	if len(a.Configurations) > 3 {
-		return fmt.Errorf("invalid authorization")
-	}
-	for base, entries := range a.Configurations {
-		if _, err := revision(base); err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if _, err := limiter.ValidateSourceFilter(entry.IPFilter); err != nil {
-				return err
-			}
-		}
-	}
-	var entries []AuthorizedInbound
-	if m.state.Publication != nil {
-		var ok bool
-		entries, ok = a.entriesFor(m.state.Publication.Revision)
-		if !ok {
-			return fmt.Errorf("authorization for publication unavailable")
-		}
-	}
 	var policies []limiter.Policy
 	var guards []limiter.InboundGuard
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		if entry.Tag == "" || seen[entry.Tag] {
+	byTag := make(map[string]AuthorizedInbound, len(a.Entries))
+	for _, entry := range a.Entries {
+		if _, exists := byTag[entry.Tag]; entry.Tag == "" || exists {
 			return fmt.Errorf("invalid authorization tag")
 		}
-		seen[entry.Tag] = true
+		byTag[entry.Tag] = entry
 		route, err := entry.routeEnabled()
 		if err != nil {
 			return err
 		}
 		policies = append(policies, entry.Policies...)
-		if guardedProtocol(entry.Protocol) {
-			guards = append(guards, limiter.InboundGuard{Tag: entry.Tag, Route: route, IPFilter: entry.IPFilter})
+		guards = append(guards, limiter.InboundGuard{Tag: entry.Tag, Route: route, IPFilter: entry.IPFilter})
+	}
+	if err := limiter.ValidatePolicies(policies); err != nil {
+		return err
+	}
+	if err := limiter.ValidateInboundGuards(guards); err != nil {
+		return err
+	}
+	if prepared != nil {
+		policies, guards = prepared.policies, prepared.guards
+	} else if m.runtimeConfig != nil {
+		// A baseline-only refresh must keep the gate aligned with the running listeners.
+		policies, guards = nil, nil
+		for _, inbound := range m.runtimeConfig.InboundConfigs {
+			if !guardedProtocol(inbound.Protocol) {
+				continue
+			}
+			guard := limiter.InboundGuard{Tag: inbound.Tag}
+			if entry := byTag[inbound.Tag]; entry.Protocol == inbound.Protocol {
+				policies = append(policies, entry.Policies...)
+				guard.Route = len(entry.RouteClient) > 0
+				guard.IPFilter = entry.IPFilter
+			}
+			guards = append(guards, guard)
 		}
 	}
 	if a.ClientTraffic != nil {
 		if err := a.ClientTraffic.Validate(); err != nil {
 			return err
 		}
-	}
-	if err := limiter.ValidatePolicies(policies); err != nil {
-		return err
 	}
 	oldState, oldLease, oldOffline := m.state, m.leaseUntil, m.offline
 	m.state.Authorization = &a
@@ -355,47 +349,84 @@ func (m *Manager) stageAuthorization(a Authorization) error {
 		m.state, m.leaseUntil, m.offline = oldState, oldLease, oldOffline
 		return err
 	}
-	if err := m.policies.ApplyAuthorization(policies, guards); err != nil {
-		m.offline = true
-		m.leaseUntil = time.Time{}
-		m.policies.SetKeepOffline(false)
-		m.policies.SetLease(time.Time{})
-		return err
+	if prepared != nil || m.state.Publication != nil {
+		if err := m.policies.ApplyAuthorization(policies, guards); err != nil {
+			m.state, m.leaseUntil, m.offline = oldState, oldLease, oldOffline
+			return errors.Join(err, m.save())
+		}
 	}
 	if a.ClientTraffic != nil {
 		m.policies.SetClientTraffic(*a.ClientTraffic)
 	} else {
 		m.policies.SetClientTraffic(limiter.ClientTrafficPolicy{})
 	}
-	m.policies.SetKeepOffline(a.OfflineAction == "keep_running")
+	m.policies.SetKeepOffline(a.OfflineAction != "stop")
 	m.policies.SetLease(m.leaseUntil)
-	slog.Info("Authorization revision accepted", "event", "authorization.apply", "revision", a.Revision, "configurations", len(a.Configurations), "policies", len(policies))
+	slog.Info("Authorization revision accepted", "event", "authorization.apply", "revision", a.Revision, "entries", len(a.Entries), "policies", len(policies))
 	return nil
 }
-func (m *Manager) buildAuthorized(p *Publication) (*conf.Config, *core.Config, error) {
-	canonical, _, err := prepareCanonical([]byte(p.Config))
+
+type authorizedConfig struct {
+	config   *conf.Config
+	core     *core.Config
+	policies []limiter.Policy
+	guards   []limiter.InboundGuard
+}
+
+// Building never changes the active policy gate or running core.
+func buildAuthorized(p *Publication, auth *Authorization) (*authorizedConfig, error) {
+	canonical, err := p.canonicalBase()
+	if err != nil {
+		return nil, err
+	}
+	if auth == nil {
+		return nil, fmt.Errorf("authorization for publication unavailable")
+	}
+	secretData, candidate, policies, guards, err := overlayAuthorization(canonical, auth)
+	if err != nil {
+		return nil, logging.Stage("overlay_authorization", err)
+	}
+	logging.ConfigSecrets(secretData)
+	var pb *core.Config
+	err = guard(func() error {
+		var buildErr error
+		pb, buildErr = candidate.Build()
+		return buildErr
+	})
+	if err != nil {
+		return nil, logging.Stage("build_authorized_config", err)
+	}
+	injectPolicyDispatcher(pb)
+	return &authorizedConfig{candidate, pb, policies, guards}, nil
+}
+
+func (m *Manager) prepareRuntime(p *Publication) (*conf.Config, *core.Config, error) {
+	prepared, err := buildAuthorized(p, m.state.Authorization)
 	if err != nil {
 		return nil, nil, err
 	}
-	auth := m.state.Authorization
-	if _, ok := auth.entriesFor(p.Revision); !ok {
-		return nil, nil, fmt.Errorf("authorization for publication unavailable")
-	}
-	secretData, candidate, policies, guards, err := overlayAuthorization(canonical, p.Revision, auth)
-	if err != nil {
-		return nil, nil, logging.Stage("overlay_authorization", err)
-	}
-	logging.ConfigSecrets(secretData)
-	pb, err := candidate.Build()
-	if err != nil {
-		return nil, nil, logging.Stage("build_authorized_config", err)
-	}
-	if err = m.policies.ApplyAuthorization(policies, guards); err != nil {
+	if err = m.policies.ApplyAuthorization(prepared.policies, prepared.guards); err != nil {
 		return nil, nil, logging.Stage("apply_policies", err)
 	}
-	injectPolicyDispatcher(pb)
-	return candidate, pb, nil
+	return prepared.config, prepared.core, nil
 }
+
+// Called under m.mu. Keep the last revision as the rollback fence even when
+// the next exchange must fetch a full grant.
+func (m *Manager) expandLease(a *Authorization) error {
+	if !a.LeaseOnly {
+		return nil
+	}
+	cached := m.state.Authorization
+	if m.needFullGrant || cached == nil || cached.Revision == "" || cached.Revision != a.Revision {
+		m.needFullGrant = true
+		return fmt.Errorf("authorization lease does not match cached revision")
+	}
+	a.Entries, a.ClientTraffic = cached.Entries, cached.ClientTraffic
+	a.LeaseOnly = false
+	return nil
+}
+
 func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) error {
 	defer m.syncGeodataDemand()
 	if a.OfflineTolerance < 60 || a.OfflineTolerance > 604800 {
@@ -406,8 +437,8 @@ func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) erro
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.policies.MatchesLedger(a.LedgerGeneration, a.LedgerRecoveryID) {
-		return fmt.Errorf("authorization ledger mismatch")
+	if err := m.expandLease(&a); err != nil {
+		return err
 	}
 	if m.closing {
 		return fmt.Errorf("shutting down")
@@ -415,53 +446,71 @@ func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) erro
 	if !m.policies.Healthy() {
 		return fmt.Errorf("ledger not healthy")
 	}
-	if a.LedgerAck != "" {
-		m.policies.Acknowledge(a.LedgerGeneration, a.LedgerAck)
-		a.LedgerAck = ""
-	}
 	unchanged := m.state.Authorization != nil && m.state.Authorization.Revision == a.Revision
 	wasOffline := m.offline
-	if unchanged {
-		m.leaseUntil = time.Now().Add(time.Duration(a.OfflineTolerance) * time.Second)
-		m.policies.SetKeepOffline(a.OfflineAction == "keep_running")
-		m.policies.SetLease(m.leaseUntil)
-		m.offline = false
-		if wasOffline || time.Since(m.state.AuthorizedAt) > 30*time.Second {
-			m.state.OfflineProtected = false
-			m.state.AuthorizedAt = time.Now().UTC()
-			if err := m.save(); err != nil {
-				m.offline = true
-				m.leaseUntil = time.Time{}
-				m.policies.SetKeepOffline(false)
-				m.policies.SetLease(time.Time{})
+	p := m.state.Publication
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.state.Authorization != nil && !unchanged {
+		old, _ := revision(m.state.Authorization.Revision)
+		next, err := revision(a.Revision)
+		if err != nil || next < old {
+			return fmt.Errorf("invalid or stale authorization")
+		}
+	}
+	var prepared *authorizedConfig
+	if p != nil && !m.state.Stopped && (!unchanged || wasOffline || m.instance == nil || m.authorizationApplied != a.Revision) {
+		if p.buildError != nil && p.failedAuthorization == a.Revision {
+			return p.buildError
+		}
+		var err error
+		prepared, err = buildAuthorized(p, &a)
+		if err != nil {
+			code := configurationErrorCode(err, "authorization_apply_failed")
+			var pathErr *os.PathError
+			if code == "authorization_apply_failed" && !errors.As(err, &pathErr) {
+				p.failedAuthorization, p.buildError = a.Revision, err
+			}
+			_, err = m.failure("authorization", code, err)
+			return err
+		}
+		p.failedAuthorization, p.buildError = "", nil
+	}
+	if unchanged && !m.needFullGrant && reflect.DeepEqual(m.state.Authorization, &a) {
+		if prepared != nil {
+			if err := m.policies.ApplyAuthorization(prepared.policies, prepared.guards); err != nil {
 				return err
 			}
 		}
+		if err := m.renewLease(a); err != nil {
+			return err
+		}
 	} else {
-		if err := m.stageAuthorization(a); err != nil {
+		if err := m.stageAuthorization(a, prepared); err != nil {
 			return err
 		}
 	}
+	m.needFullGrant = false
 	if m.state.Stopped || m.state.Publication == nil {
 		if wasOffline {
-			reason := "publication_mismatch"
+			reason := "no_publication"
 			if m.state.Stopped {
 				reason = "manually_stopped"
-			} else if m.state.Publication == nil {
-				reason = "no_publication"
 			}
-			slog.Info("Authorization lease restored; automatic core start skipped", "event", "authorization.recovered", "reason", reason, "revision", a.Revision, "configurations", len(a.Configurations), "offline_tolerance_seconds", a.OfflineTolerance)
+			slog.Info("Authorization lease restored; automatic core start skipped", "event", "authorization.recovered", "reason", reason, "revision", a.Revision, "entries", len(a.Entries), "offline_tolerance_seconds", a.OfflineTolerance)
 		}
 		return nil
 	}
-	if unchanged && !wasOffline && m.instance != nil && m.authorizationApplied == a.Revision {
+	if prepared == nil {
 		return nil
 	}
-	previous := m.runtimeConfig
-	cfg, pb, err := m.buildAuthorized(m.state.Publication)
-	if err == nil {
-		_, err = m.applyConfig(ctx, cfg, pb)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	previous := m.runtimeConfig
+	cfg := prepared.config
+	_, err := m.applyConfig(ctx, cfg, prepared.core)
 	if err != nil {
 		m.authorizationApplied = ""
 		if recoveryErr := m.restoreRuntime(previous); recoveryErr != nil {
@@ -492,27 +541,34 @@ func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) erro
 		}
 	}
 	if wasOffline {
-		slog.Info("Authorization restored; core resumed", "event", "authorization.recovered", "revision", a.Revision, "configurations", len(a.Configurations), "offline_tolerance_seconds", a.OfflineTolerance)
+		slog.Info("Authorization restored; core resumed", "event", "authorization.recovered", "revision", a.Revision, "entries", len(a.Entries), "offline_tolerance_seconds", a.OfflineTolerance)
 	}
 	return nil
 }
 func (m *Manager) AuthorizationReport() map[string]any {
-	report := m.policies.Report()
+	report := m.policies.SyncReport()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	report["recovery_eligible"] = m.instance == nil && m.state.Publication == nil && m.state.Authorization == nil && m.offline && !m.closing && report["sequence"] == "1" && report["recovery_id"] == "" && len(report["records"].([]limiter.Usage)) == 0 && m.policies.Healthy()
+	// A cached grant may have started with a freshly rebuilt database. Fetch its current
+	// baseline before reporting a locally initialized period as authoritative.
+	if m.needFullGrant {
+		report["records"] = json.RawMessage("[]")
+	}
 	rev := ""
 	keys := []string{}
-	if m.instance != nil && !m.offline && m.state.Authorization != nil && m.state.Publication != nil && m.authorizationApplied == m.state.Authorization.Revision && m.policies.Healthy() {
+	if m.instance != nil && m.runtimeConfig != nil && !m.offline && m.state.Authorization != nil && m.state.Publication != nil && m.authorizationApplied == m.state.Authorization.Revision && m.policies.Healthy() {
 		rev = m.state.Authorization.Revision
-		entries, _ := m.state.Authorization.entriesFor(m.state.Publication.Revision)
-		for _, e := range entries {
-			keys = append(keys, e.Key)
+		protocols := make(map[string]string, len(m.runtimeConfig.InboundConfigs))
+		for _, inbound := range m.runtimeConfig.InboundConfigs {
+			protocols[inbound.Tag] = inbound.Protocol
+		}
+		for _, entry := range m.state.Authorization.Entries {
+			if guardedProtocol(entry.Protocol) && protocols[entry.Tag] == entry.Protocol {
+				keys = append(keys, entry.Key)
+			}
 		}
 	}
 	if !m.policies.SourceGeoIPReady() {
-		rev = ""
-		keys = []string{}
 		report["source_geoip_pending"] = true
 	}
 	report["authorization_revision"] = rev
@@ -520,29 +576,11 @@ func (m *Manager) AuthorizationReport() map[string]any {
 	return report
 }
 
-func (m *Manager) RecoverLedger(ctx context.Context, recovery limiter.Recovery) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if m.closing || m.instance != nil || m.state.Publication != nil || m.state.Authorization != nil || !m.offline {
-		return fmt.Errorf("ledger recovery requires fresh installation")
-	}
-	if err := m.policies.Recover(recovery); err != nil {
-		return err
-	}
-	if !m.policies.MatchesLedger(recovery.Generation, recovery.ID) {
-		return nil
-	}
-	m.state.Stopped = m.state.Stopped || m.policies.RecoveredStopped()
-	slog.Info("Controller usage baseline persisted; awaiting authorization confirmation", "event", "billing.recovery", "recovery_id", recovery.ID, "records", len(recovery.Records))
-	return nil
-}
 func (m *Manager) watchLease() {
 	defer close(m.watchDone)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	closed := false
 	for {
 		select {
 		case <-m.watchStop:
@@ -555,10 +593,14 @@ func (m *Manager) watchLease() {
 			logging.Recovered("billing.health")
 		}
 		if !m.policies.LeaseExpired() {
+			closed = false
 			logging.Recovered("authorization.offline_lock")
 			continue
 		}
-		m.policies.CloseAll()
+		if !closed {
+			m.policies.CloseAll()
+			closed = true
+		}
 		if !m.mu.TryLock() {
 			logging.Failure("authorization.offline_lock", "error_code", "runtime_lock_busy", "stage", "stop_core", "managed_connections_closed", true)
 			continue
@@ -584,7 +626,7 @@ func (m *Manager) watchLease() {
 		}
 		if changed {
 			m.state.OfflineProtected = true
-			if err := m.save(); err != nil {
+			if err := m.saveLease(); err != nil {
 				slog.Error("Offline protection persistence failed", "event", "authorization.offline", "stage", "persist_protection", "cause", logging.Cause(err))
 			}
 		}
@@ -592,38 +634,38 @@ func (m *Manager) watchLease() {
 	}
 }
 
-// ConfirmManagedLease only confirms the exact already-applied grant during maintenance.
-// New/revoked grants and unhealthy/offline state must go through normal reconciliation.
-func (m *Manager) ConfirmManagedLease(raw json.RawMessage) error {
-	var a Authorization
-	if strictjson.Unmarshal(raw, &a) != nil {
-		return fmt.Errorf("invalid authorization")
-	}
+// ConfirmManagedLease accepts only the exact already-applied grant during maintenance.
+func (m *Manager) ConfirmManagedLease(a Authorization) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	previous, _ := json.Marshal(m.state.Authorization)
-	a.LedgerAck = ""
-	candidate, _ := json.Marshal(a)
-	if m.closing || m.offline || m.instance == nil || m.state.Publication == nil || m.applied != m.state.Publication.Revision || m.authorizationApplied != a.Revision || !m.policies.Healthy() || !bytes.Equal(previous, candidate) {
+	if err := m.expandLease(&a); err != nil {
+		return err
+	}
+	if m.closing || m.offline || m.instance == nil || m.state.Publication == nil || m.applied != m.state.Publication.Revision || m.authorizationApplied != a.Revision || !m.policies.Healthy() || !reflect.DeepEqual(m.state.Authorization, &a) {
 		return fmt.Errorf("authorization changed during maintenance")
 	}
-	if a.OfflineTolerance < 60 || a.OfflineTolerance > 604800 {
-		return fmt.Errorf("invalid offline tolerance")
+	if err := m.renewLease(a); err != nil {
+		return err
 	}
-	if !validOfflineAction(a.OfflineAction) {
-		return fmt.Errorf("invalid offline action")
-	}
-	m.leaseUntil = time.Now().Add(time.Duration(a.OfflineTolerance) * time.Second)
-	m.policies.SetLease(m.leaseUntil)
-	if time.Since(m.state.AuthorizedAt) > 30*time.Second {
+	m.needFullGrant = false
+	return nil
+}
+
+func (m *Manager) renewLease(a Authorization) error {
+	if m.offline || time.Since(m.state.AuthorizedAt) > 30*time.Second {
+		previous := m.state.AuthorizedAt
 		m.state.AuthorizedAt = time.Now().UTC()
-		if err := m.save(); err != nil {
-			m.offline = true
-			m.leaseUntil = time.Time{}
-			m.policies.SetLease(time.Time{})
+		m.state.OfflineProtected = false
+		if err := m.saveLease(); err != nil {
+			m.state.AuthorizedAt = previous
+			m.state.OfflineProtected = m.offline
 			return err
 		}
 	}
+	m.leaseUntil = time.Now().Add(time.Duration(a.OfflineTolerance) * time.Second)
+	m.policies.SetKeepOffline(a.OfflineAction != "stop")
+	m.policies.SetLease(m.leaseUntil)
+	m.offline = false
 	return nil
 }
 
@@ -633,16 +675,20 @@ func (m *Manager) SourceBindings(ctx context.Context, raw json.RawMessage) (json
 		return nil, err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closing {
+	closing := m.closing
+	applied := m.authorizationApplied
+	m.mu.Unlock()
+	if closing {
 		return nil, fmt.Errorf("agent closing")
 	}
 	result, err := m.policies.SourceBindings(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	if m.instance != nil && !m.offline && m.state.Authorization != nil && m.authorizationApplied == m.state.Authorization.Revision {
-		result["applied_revision"] = m.authorizationApplied
+	m.mu.Lock()
+	if m.instance != nil && !m.offline && m.state.Authorization != nil && applied == m.authorizationApplied && applied == m.state.Authorization.Revision {
+		result["applied_revision"] = applied
 	}
+	m.mu.Unlock()
 	return json.Marshal(result)
 }

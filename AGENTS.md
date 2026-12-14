@@ -15,7 +15,8 @@
 - 先读实际代码与测试再做最小必要修改；保留其他协作者未提交变更，不格式化无关文件。
 - 除非用户明确要求，禁止修改 `xray-core/**`；未获授权不执行 `git commit` / `push` 或 R2/S3 发布。
 - 通信协议变更须与主控仓库 `../shion/shion-api/` 保持兼容；受控端 JSON 统一使用 `strictjson` 解码（新增主控字段须同步声明，否则同步会被拒绝）。仅"窥视"错误码或协议版本、随后再严格解码完整文档的位置可用 `encoding/json`，并须注释原因；本地状态文件与第三方响应（如 Cloudflare WARP）不在此列。
-- 主动连接握手（WebSocket / HTTP 推送）只接受签名 v2：`securechan.HandshakeMessage`（`"shion-kx-v2\n" + 通道 + "\n" + Agent 临时公钥 + 主控临时公钥`），主控同时下发 v1 仅供旧版 Agent；HTTP 推送的明文握手只携带 `handshake`、`instance_id`、`machine_id`，系统信息只走加密心跳。
+- Agent 从 `master_url`（HTTPS）主动建立 WSS 连接，首帧 `auth` 发送 `token` 和 `instance_id`，同客户端新连接接管旧连接。心跳、探针、Xray 同步和管理 RPC 统一使用 JSON 文本帧，RPC 直接分发到进程内 handler。主控迁移探针通过 HTTPS `Authorization: Bearer <token>` 校验 `target_digest`。
+- 授权使用单份 `entries`，首次同步按主控基线自动补齐账户和网卡日流量，按 `reset_sequence` 与周期单调合并。`offline_action` 默认 `keep_running`，可配置 `stop`。
 - 遵循现有 manager、context 取消与并发锁规范，后台 goroutine 必须可停止；涉及并发逻辑须补充 `-race` 测试。
 - 优雅重启（`restartAgent()`）须在 `syscall.Exec` 前有序停止服务、排空运维任务并 flush SQLite 账本。
 - 发布验签固定公钥 `internal/selfupdate/public-key.txt`，清单域前缀 `"shion-agent-release\n"`；禁止提交 `scripts/.env`、私钥、Token、数据库与日志。**正式发布只在 Release 工作流中进行**（签名私钥与 R2 凭据只存在于 GitHub Environment `release`），`build.sh publish` 在 GitHub Actions 之外拒绝执行；本地联调测试 S3 使用 `build.sh publish-local`（默认读取 `scripts/.env`，禁止指向 Cloudflare R2，仅在加 `--force` 时跳过版本递增与条件写头）。构建产物不落仓库目录：`scripts/build.sh` 只在临时目录构建并在结束时删除，需要保留时用 `--output <仓库外的空目录>`；`make build` 默认只做编译校验（输出到 `/dev/null`），`OUTPUT=<dir>` 才保留二进制。脚本只用 bash（兼容 macOS bash 3.2），须通过 `shellcheck --severity=style`；Action 固定到 commit SHA。

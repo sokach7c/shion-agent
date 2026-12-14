@@ -149,8 +149,8 @@ func CopyVerifiedRelease(binaryPath, signaturePath, manifestPath, arch, output s
 	if err != nil || info.Size() != artifact.Size {
 		return errors.New("binary size does not match signed manifest")
 	}
-	binary, err := io.ReadAll(io.LimitReader(file, artifact.Size+1))
-	if err != nil || int64(len(binary)) != artifact.Size {
+	binary := make([]byte, info.Size())
+	if _, err = io.ReadFull(file, binary); err != nil {
 		return errors.New("cannot read binary within signed size limit")
 	}
 	digest := sha256.Sum256(binary)

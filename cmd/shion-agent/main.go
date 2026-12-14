@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,7 +24,6 @@ import (
 	"github.com/sokach7c/shion-agent/internal/maintenance"
 	"github.com/sokach7c/shion-agent/internal/managed"
 	"github.com/sokach7c/shion-agent/internal/probe"
-	"github.com/sokach7c/shion-agent/internal/securechan"
 	"github.com/sokach7c/shion-agent/internal/selfupdate"
 	"github.com/sokach7c/shion-agent/internal/systeminfo"
 	"github.com/sokach7c/shion-agent/internal/transport"
@@ -34,7 +32,7 @@ import (
 	"github.com/xtls/xray-core/common/platform"
 )
 
-// DefaultShutdownTimeout bounds the graceful stop of the management listener.
+// DefaultShutdownTimeout bounds the graceful drain of managed operations.
 const DefaultShutdownTimeout = 10 * time.Second
 
 const upgradeEnv = "SHION_UPGRADE_ATTEMPT"
@@ -113,10 +111,6 @@ func execUpgrade(executable, token string) error {
 }
 
 func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *atomic.Bool) (resultErr error) {
-	publicKey, err := securechan.ParsePublicKey(cfg.MasterPublicKey)
-	if err != nil {
-		return fmt.Errorf("valid master_public_key required for management listener")
-	}
 	logging.RegisterSecrets(cfg.Token)
 	logs, err := logging.Setup(cfg.LogPath, cfg.LogLevel)
 	if err != nil {
@@ -182,48 +176,25 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 	}
 	probeManager := probe.New(ctx, xrayManager)
 
-	// The transport client and the management API depend on each other: the client
-	// serves the API's routes over RPC and the API reports the client's system info.
-	// The client is built first on the (still empty) mux; routes and the Xray sync loop
-	// are installed before Start. Port hiding is the one late reference: its hooks fire
-	// only after Start, once the listener gate below exists.
+	// WebSocket RPC dispatches directly to this in-process mux.
 	mux := http.NewServeMux()
-	var ports *listenGate
-	options := transport.Options{
-		RPC:   mux,
-		Probe: probeManager,
-	}
-	if cfg.HidePortOnWS != nil && *cfg.HidePortOnWS {
-		options.OnWebSocketUp = func() { ports.onWSConnected() }
-		options.OnWebSocketDown = func() { ports.onWSDisconnected() }
-	}
-	client := transport.NewClient(cfg, options)
+	client := transport.NewClient(cfg, transport.Options{OnXrayWake: xrayManager.WakeSync, RPC: mux, Probe: probeManager})
 	management := api.New(api.Deps{
 		Config:        cfg,
 		ConfigPath:    cfgFile,
 		Gate:          gate,
 		SystemInfo:    client.SystemInfo,
 		XrayLogStatus: xrayManager.LogStatus,
-		Routes:        slices.Concat(xrayManager.Routes(), managedService.Routes(), probeManager.Routes()),
+		Routes:        slices.Concat(xrayManager.Routes(), managedService.Routes()),
 		Restart:       func() { restart.Store(true); cancel() },
 	})
 	management.Register(mux)
 	client.SetXraySync(func(ctx context.Context) {
-		xrayManager.Sync(ctx, xray.SyncDeps{Exchange: client.ExchangeXray, Maintenance: gate.Run, Diagnostics: management.Diagnostics, Operation: managedService.Dispatch})
+		xrayManager.Sync(ctx, xray.SyncDeps{Exchange: client.ExchangeXray, Maintenance: gate.Run})
 	})
 
-	var server *http.Server
 	defer func() {
 		cancel()
-		if server != nil {
-			shutdownCtx, stop := context.WithTimeout(context.Background(), DefaultShutdownTimeout)
-			if err := server.Shutdown(shutdownCtx); err != nil {
-				slog.Error("Agent transport shutdown failed", "event", "agent.shutdown", "cause", logging.Cause(err))
-				_ = server.Close()
-				resultErr = errors.Join(resultErr, errShutdown, err)
-			}
-			stop()
-		}
 		client.Stop()
 		probeManager.Stop()
 		// Drain operations before closing the core they may reload or write to.
@@ -242,21 +213,6 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 		}
 		managedService.FakeSite.Close()
 	}()
-	var inbound http.Handler = mux
-	inbound = transport.CryptoMiddleware(publicKey, cfg.Token, inbound)
-	inbound = logging.Requests(inbound)
-	inbound = transport.PullAuthMiddleware(cfg.Token, inbound)
-	server = &http.Server{
-		Addr: ":" + cfg.ListenPort, Handler: logging.RecoverHTTP(inbound), ErrorLog: logging.ServerLogger("management"),
-		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
-		WriteTimeout: 6 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024,
-		BaseContext: func(net.Listener) context.Context { return ctx },
-	}
-	listener, err := net.Listen("tcp", server.Addr)
-	if err != nil {
-		slog.Error("Agent listener initialization failed", "event", "agent.start_failed", "stage", "listen", "port", cfg.ListenPort, "cause", logging.Cause(err))
-		return fmt.Errorf("Agent listener initialization failed")
-	}
 	if token := os.Getenv(upgradeEnv); token != "" {
 		binary, err := os.Executable()
 		if err == nil && startupErr == nil && xrayManager.AuthorizationReport()["storage_error"] == false {
@@ -265,16 +221,13 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 			err = errors.Join(err, startupErr, errors.New("upgrade startup health check failed"))
 		}
 		if err != nil {
-			listener.Close()
 			return err
 		}
 		os.Unsetenv(upgradeEnv)
 	}
-	ports = newListenGate(server, listener)
 	client.Start(ctx)
-	slog.Info("Agent started", "event", "agent.start", "version", version.Version, "mode", cfg.ConnectionMode, "port", cfg.ListenPort, "log_level", cfg.LogLevel)
+	slog.Info("Agent started", "event", "agent.start", "version", version.Version, "log_level", cfg.LogLevel)
 	<-ctx.Done()
-	ports.stop()
 	slog.Info("Management transport stopped; draining managed operations and core", "event", "agent.shutdown")
 	return nil
 }

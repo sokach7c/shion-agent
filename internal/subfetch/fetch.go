@@ -8,7 +8,6 @@
 package subfetch
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/base64"
@@ -204,25 +203,25 @@ func (f *Fetcher) fetch(ctx context.Context, req Request, limit int) Result {
 		result.ErrorCode = "too_large"
 		return result
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
+	var body encodedBody
+	encoder := base64.NewEncoder(base64.StdEncoding, &body)
+	compressor := gzip.NewWriter(encoder)
+	n, err := io.Copy(compressor, io.LimitReader(response.Body, int64(limit)+1))
+	if n > int64(limit) {
+		result.ErrorCode = "too_large"
+		return result
+	}
+	if err == nil {
+		err = compressor.Close()
+	}
+	if err == nil {
+		err = encoder.Close()
+	}
 	if err != nil {
 		result.ErrorCode = errorCode(ctx, err)
 		return result
 	}
-	if len(body) > limit {
-		result.ErrorCode = "too_large"
-		return result
-	}
-	encoded, err := encode(body)
-	if err != nil {
-		result.ErrorCode = "encode_failed"
-		return result
-	}
-	if len(encoded) > maxEncodedBody {
-		result.ErrorCode = "too_large"
-		return result
-	}
-	result.Encoding, result.Body, result.Size = EncodingGzipB64, encoded, len(body)
+	result.Encoding, result.Body, result.Size = EncodingGzipB64, body.String(), int(n)
 	return result
 }
 
@@ -236,19 +235,13 @@ func pickHeaders(header http.Header) map[string]string {
 	return out
 }
 
-func encode(body []byte) (string, error) {
-	var buffer bytes.Buffer
-	writer, err := gzip.NewWriterLevel(&buffer, gzip.BestCompression)
-	if err != nil {
-		return "", err
+type encodedBody struct{ strings.Builder }
+
+func (b *encodedBody) Write(data []byte) (int, error) {
+	if len(data) > maxEncodedBody-b.Len() {
+		return 0, failure("too_large")
 	}
-	if _, err := writer.Write(body); err != nil {
-		return "", err
-	}
-	if err := writer.Close(); err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(buffer.Bytes()), nil
+	return b.Builder.Write(data)
 }
 
 func errorCode(ctx context.Context, err error) string {

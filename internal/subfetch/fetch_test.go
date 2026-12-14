@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -207,5 +208,24 @@ func TestConcurrentFetchesAreBounded(t *testing.T) {
 	wg.Wait()
 	if peak > maxConcurrent {
 		t.Fatalf("peak concurrency %d > %d", peak, maxConcurrent)
+	}
+}
+
+func TestEncodedBodyLimitStopsIncompressibleStream(t *testing.T) {
+	var output encodedBody
+	output.Grow(maxEncodedBody)
+	if _, err := output.Write(make([]byte, maxEncodedBody)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := output.Write([]byte{0}); err != failure("too_large") || output.Len() != maxEncodedBody {
+		t.Fatal(err, output.Len())
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.CopyN(w, rand.Reader, 4<<20)
+	}))
+	defer server.Close()
+	result, err := loopback().Fetch(t.Context(), Request{URL: server.URL, UserAgent: mihomo})
+	if err != nil || result.ErrorCode != "too_large" || result.Body != "" {
+		t.Fatal(err, result.ErrorCode, len(result.Body))
 	}
 }

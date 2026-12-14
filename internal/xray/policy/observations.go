@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Observations are process-lifetime counters. Billing resets and recovery never
+// Observations are process-lifetime counters. Billing resets and baselines never
 // alter these values; they are not persisted to or restored from the ledger.
 type Observation struct {
 	UserID, InboundID, Epoch string
@@ -29,8 +29,9 @@ func (m *PolicyManager) Observations() []Observation {
 	result := make([]Observation, 0, len(m.accounts))
 	for _, a := range m.accounts {
 		a.mu.Lock()
-		// Keep revoked accounts with final counters; do not lose their last interval.
-		if a.policy.UserID != "" {
+		// Emit the terminal interval once.
+		if a.policy.UserID != "" && !a.finalObserved {
+			a.finalObserved = !a.active && len(a.sessions) == 0
 			result = append(result, Observation{UserID: a.policy.UserID, InboundID: a.policy.InboundID,
 				Epoch: m.observationEpoch, Monotonic: time.Since(m.observationStarted).Milliseconds(),
 				Uplink: a.observedUp, Downlink: a.observedDown, Connections: len(a.sessions),

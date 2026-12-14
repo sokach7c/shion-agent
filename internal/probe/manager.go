@@ -6,13 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/sokach7c/shion-agent/internal/httpapi"
 	"github.com/sokach7c/shion-agent/internal/logging"
 	"github.com/sokach7c/shion-agent/internal/strictjson"
 )
@@ -32,19 +29,16 @@ type Manager struct {
 	closed      bool
 	config      Config
 	epoch       string
-	registered  bool
-	sequence    uint64
-	messages    map[string]*pending
-	held        string
+	nextReport  time.Time
+	last        sentReport
 	queue       []batch
 	queueBytes  int
 	baselines   map[string]Point
 	dirty       bool
-	lastError   string
 }
 
 func New(ctx context.Context, readers ...ExternalReader) *Manager {
-	m := &Manager{ctx: ctx, messages: map[string]*pending{}, groupStatus: map[string]Reading{}, queueErrors: map[string]Reading{}, baselines: map[string]Point{}}
+	m := &Manager{ctx: ctx, groupStatus: map[string]Reading{}, queueErrors: map[string]Reading{}, baselines: map[string]Point{}}
 	if len(readers) > 0 {
 		m.external = readers[0]
 	}
@@ -53,7 +47,6 @@ func New(ctx context.Context, readers ...ExternalReader) *Manager {
 func (m *Manager) Capabilities() []string {
 	return []string{"system", "network", "probe", "xray", "user_inbound"}
 }
-func (m *Manager) AckTimeout() time.Duration { return ackTimeout }
 func (m *Manager) Stop() {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -65,24 +58,6 @@ func (m *Manager) Stop() {
 		cancel()
 	}
 	m.workers.Wait()
-}
-func (m *Manager) enqueue(action string, value map[string]any) string {
-	data, err := json.Marshal(value)
-	if err != nil {
-		m.lastError = "encode_failed"
-		return ""
-	}
-	id, _ := value["request_id"].(string)
-	m.messages[id] = &pending{Message: Message{Action: action, Payload: data}}
-	return id
-}
-func (m *Manager) beginEpoch(expected *string) {
-	m.messages = map[string]*pending{}
-	m.held = ""
-	m.sequence = 0
-	m.epoch = uuid()
-	m.registered = false
-	m.enqueue("epoch", map[string]any{"version": ProtocolVersion, "request_id": uuid(), "report_epoch": m.epoch, "expected_epoch": expected})
 }
 func (m *Manager) ApplyConfig(cfg Config) error {
 	if cfg.Version != ProtocolVersion || !validID(cfg.Revision) || !cfg.validIntervals() || (cfg.UserDetails && !cfg.Groups["xray"]) || len(cfg.Targets) > 3 || !validTargets(cfg) {
@@ -100,10 +75,6 @@ func (m *Manager) ApplyConfig(cfg Config) error {
 			m.mu.Unlock()
 			return fmt.Errorf("conflicting monitoring revision")
 		}
-		// A restarted controller can retain the same config but lose the stream epoch.
-		if m.registered && (cfg.Epoch == nil || *cfg.Epoch != m.epoch) {
-			m.beginEpoch(cfg.Epoch)
-		}
 		m.mu.Unlock()
 		return nil
 	}
@@ -120,19 +91,22 @@ func (m *Manager) ApplyConfig(cfg Config) error {
 	m.queue = nil
 	m.queueBytes = 0
 	m.baselines = map[string]Point{}
-	m.dirty = false
-	m.beginEpoch(cfg.Epoch)
-	m.enqueue("applied", map[string]any{"version": ProtocolVersion, "request_id": uuid(), "config_revision": cfg.Revision, "status": "applied"})
+	m.epoch = uuid()
+	m.last = sentReport{}
+	// Even an all-disabled configuration needs one report to confirm application.
+	m.dirty = true
+	m.nextReport = time.Time{}
+	if cfg.Groups["system"] || cfg.Groups["network"] || cfg.Groups["probe"] || cfg.Groups["xray"] {
+		period := time.Duration(cfg.ReportIntervalSeconds) * time.Second
+		m.nextReport = time.Now().Add(time.Duration(rand.Int64N(int64(period))))
+	}
 	ctx, stop := context.WithCancel(m.ctx)
 	m.cancel = stop
 	m.mu.Unlock()
 	// Each collector owns its sampler. Slow probes never block CPU/network samples.
 	jobs := map[string]int{}
 	if cfg.Groups["system"] {
-		for _, g := range []string{"cpu", "memory"} {
-			jobs[g] = cfg.SystemIntervalSeconds
-		}
-		for _, g := range []string{"load", "uptime", "processes"} {
+		for _, g := range []string{"cpu", "memory", "load", "uptime", "processes"} {
 			jobs[g] = cfg.SystemIntervalSeconds
 		}
 		jobs["disk"] = max(60, cfg.SystemIntervalSeconds)
@@ -155,9 +129,6 @@ func (m *Manager) ApplyConfig(cfg Config) error {
 		m.dirty = true
 		m.mu.Unlock()
 	}
-	if len(jobs) == 0 && !cfg.Groups["probe"] {
-		return nil
-	}
 	for group, seconds := range jobs {
 		m.workers.Add(1)
 		go func(group string, seconds int) {
@@ -165,29 +136,6 @@ func (m *Manager) ApplyConfig(cfg Config) error {
 			m.collectLoop(ctx, cfg, group, time.Duration(seconds)*time.Second)
 		}(group, seconds)
 	}
-	m.workers.Add(1)
-	go func() {
-		defer m.workers.Done()
-		period := time.Duration(cfg.ReportIntervalSeconds) * time.Second
-		// Spread report phases across clients without changing sampling windows.
-		phase := time.NewTimer(time.Duration(rand.Int64N(int64(period))))
-		defer phase.Stop()
-		select {
-		case <-ctx.Done():
-			return
-		case <-phase.C:
-		}
-		tick := time.NewTicker(period)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				m.freeze()
-			}
-		}
-	}()
 	return nil
 }
 func (m *Manager) collectLoop(ctx context.Context, cfg Config, group string, period time.Duration) {
@@ -283,9 +231,6 @@ func (m *Manager) record(group string, snapshot Snapshot) {
 				point.Tags = map[string]string{}
 			}
 			if point.Status != "ok" {
-				if point.Error != "" {
-					m.lastError = point.Error
-				}
 				point.Value = nil
 				point.WindowMS = nil
 			}
@@ -333,35 +278,66 @@ func (m *Manager) record(group string, snapshot Snapshot) {
 	m.expireQueue()
 }
 func (m *Manager) capacityError(group, code string) {
-	m.lastError = code
 	m.queueErrors[group] = Reading{At: time.Now().UTC().Format(time.RFC3339Nano), Status: "error", Error: code}
 	m.dirty = true
 	logging.Failure("probe.capacity", "error_code", code)
 }
 func (m *Manager) expireQueue() {
 	now := time.Now()
-	count := 0
-	for count < len(m.queue) && (m.queueBytes > maxQueueBytes || now.Sub(m.queue[count].At) > maxQueueAge) {
-		item := m.queue[count]
-		m.queueBytes -= item.Bytes
-		m.capacityError(item.Group, "buffer_overflow")
-		m.queue[count] = batch{}
-		count++
+	if len(m.queue) == 0 || m.queueBytes <= maxQueueBytes && now.Sub(m.queue[0].At) <= maxQueueAge {
+		return
 	}
-	m.queue = m.queue[count:]
+	// Reserve up to 64 KiB of recent samples for each host group under user churn.
+	const reserve = 64 << 10
+	remaining := map[string]int{"system": 0, "network": 0, "probe": 0}
+	for _, item := range m.queue {
+		if _, ok := remaining[item.Group]; ok {
+			remaining[item.Group] += item.Bytes
+		}
+	}
+	kept := m.queue[:0]
+	dropped := map[string]bool{}
+	for _, item := range m.queue {
+		size, host := remaining[item.Group]
+		if host {
+			remaining[item.Group] -= item.Bytes
+		}
+		if now.Sub(item.At) > maxQueueAge || m.queueBytes > maxQueueBytes && (!host || size > reserve) {
+			m.queueBytes -= item.Bytes
+			dropped[item.Group] = true
+			continue
+		}
+		kept = append(kept, item)
+	}
+	for group := range dropped {
+		m.capacityError(group, "buffer_overflow")
+	}
+	clear(m.queue[len(kept):])
+	m.queue = kept
 	if len(m.queue) == 0 {
 		m.queue = nil
 	}
 }
-func (m *Manager) freeze() {
+
+// NextReport runs on the WebSocket upload tick. A missing reply never blocks newer samples.
+func (m *Manager) NextReport() json.RawMessage {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.registered || m.held != "" || m.closed {
-		return
+	now := time.Now()
+	if m.closed || m.epoch == "" || now.Before(m.nextReport) {
+		return nil
 	}
 	m.expireQueue()
+	if m.last.payload != nil && !now.Before(m.last.expires) {
+		m.last = sentReport{}
+		m.dirty = true
+	}
+	if m.last.payload != nil && !now.Before(m.last.retryAt) {
+		m.last.retryAt = now.Add(retryDelay)
+		return m.last.payload
+	}
 	if !m.dirty && len(m.queue) == 0 {
-		return
+		return nil
 	}
 	groups := map[string]Reading{}
 	for group, reading := range m.groupStatus {
@@ -373,7 +349,7 @@ func (m *Manager) freeze() {
 	for group, reading := range m.queueErrors {
 		groups[group] = reading
 	}
-	report := Report{Version: ProtocolVersion, RequestID: uuid(), Epoch: m.epoch, Sequence: strconv.FormatUint(m.sequence+1, 10), Revision: m.config.Revision, Groups: groups, Points: []Point{}}
+	report := Report{Version: ProtocolVersion, RequestID: uuid(), Epoch: m.epoch, Revision: m.config.Revision, Groups: groups, Points: []Point{}}
 	count, size := 0, 4096
 	for _, item := range m.queue {
 		if len(report.Points)+len(item.Points) > MaxReportPoints || size+item.Bytes > MaxReportBytes {
@@ -386,11 +362,13 @@ func (m *Manager) freeze() {
 	encoded, err := json.Marshal(report)
 	if err != nil || len(encoded) > MaxReportBytes {
 		m.capacityError("system", "report_limit")
-		return
+		return nil
 	}
-	m.messages[report.RequestID] = &pending{Message: Message{Action: "report", Payload: encoded}}
-	m.held = report.RequestID
-	m.sequence++
+	oldest := now
+	if count > 0 {
+		oldest = m.queue[0].At
+	}
+	m.last = sentReport{id: report.RequestID, payload: encoded, retryAt: now.Add(retryDelay), expires: oldest.Add(maxQueueAge)}
 	for i := 0; i < count; i++ {
 		m.queueBytes -= m.queue[i].Bytes
 		m.queue[i] = batch{}
@@ -398,144 +376,53 @@ func (m *Manager) freeze() {
 	m.queue = m.queue[count:]
 	if len(m.queue) == 0 {
 		m.queue = nil
+		// Keep the sampling cadence independent of jitter in the WebSocket upload tick.
+		period := time.Duration(m.config.ReportIntervalSeconds) * time.Second
+		m.nextReport = m.nextReport.Add(period)
+		if !m.nextReport.After(now) {
+			m.nextReport = now.Add(period)
+		}
 	}
 	m.dirty = false
 	m.queueErrors = map[string]Reading{}
 	logging.Recovered("probe.capacity")
+	return encoded
 }
-func (m *Manager) Pending(mark bool) []Message {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	result := []Message{}
-	now := time.Now()
-	for _, id := range sortedKeys(m.messages) {
-		p := m.messages[id]
-		if now.Before(p.Next) {
-			continue
-		}
-		result = append(result, p.Message)
-		if mark {
-			if !p.Next.IsZero() {
-				logging.Failure("probe.ack_wait."+p.Action, "error_code", "ack_pending", "action", p.Action, "epoch", m.epoch, "sequence", strconv.FormatUint(m.sequence, 10), "revision", m.config.Revision)
-			}
-			p.Next = now.Add(ackTimeout)
-		}
-	}
-	return result
-}
-func (m *Manager) HandleResult(data json.RawMessage) {
+
+// HandleResult requests a configuration refresh only for the current report.
+func (m *Manager) HandleResult(data json.RawMessage) (refresh bool) {
 	var r struct {
-		Version  int    `json:"version"`
-		ID       string `json:"request_id"`
-		Result   string `json:"result"`
-		Epoch    string `json:"report_epoch"`
-		Sequence string `json:"sequence"`
-		Error    string `json:"error"`
+		Version int    `json:"version"`
+		ID      string `json:"request_id"`
+		Result  string `json:"result"`
+		Error   string `json:"error"`
 	}
-	if strictjson.Unmarshal(data, &r) != nil || r.Version != ProtocolVersion {
+	if strictjson.Unmarshal(data, &r) != nil || r.Version != ProtocolVersion || r.ID == "" {
 		logging.Failure("probe.ack_invalid", "error_code", "invalid_ack_envelope")
-		return
+		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.messages[r.ID]
-	if p == nil {
-		slog.Debug("Unmatched monitoring acknowledgement ignored", "event", "probe.ack_ignored", "reason", "unknown_request")
-		return
-	}
-	if p.Action == "epoch" && r.Result == "registered" && r.Epoch != m.epoch {
-		logging.Failure("probe.ack_invalid", "error_code", "ack_epoch_mismatch", "epoch", m.epoch)
-		return
-	}
-	if p.Action == "report" && (r.Result == "accepted" || r.Result == "duplicate") && (r.Epoch != m.epoch || r.Sequence != strconv.FormatUint(m.sequence, 10)) {
-		logging.Failure("probe.ack_invalid", "error_code", "ack_stream_mismatch", "epoch", m.epoch, "sequence", strconv.FormatUint(m.sequence, 10), "revision", m.config.Revision)
-		return
+	if r.ID != m.last.id {
+		return false
 	}
 	switch r.Result {
-	case "registered", "accepted", "duplicate", "epoch_conflict", "config_stale", "rejected", "backpressure":
+	case "accepted":
+		logging.Recovered("probe.ack")
+		logging.Recovered("probe.backpressure")
+	case "config_stale", "rejected":
+		logging.Failure("probe.ack", "error_code", r.Result)
+		refresh = r.Result == "config_stale"
+	case "backpressure":
+		logging.Failure("probe.backpressure", "error_code", "controller_backpressure")
+		m.last.retryAt = time.Now().Add(retryDelay)
+		m.nextReport = m.last.retryAt
+		return false
 	default:
 		logging.Failure("probe.ack_invalid", "error_code", "unknown_ack_result")
-		return
-	}
-	validResult := p.Action == "epoch" && (r.Result == "registered" || r.Result == "epoch_conflict") || p.Action == "applied" && (r.Result == "accepted" || r.Result == "config_stale") || p.Action == "report" && r.Result != "registered"
-	if !validResult {
-		logging.Failure("probe.ack_invalid", "error_code", "ack_action_mismatch")
-		return
+		return false
 	}
 	logging.Recovered("probe.ack_invalid")
-	if p.Action == "epoch" {
-		if r.Result == "registered" && r.Epoch == m.epoch {
-			m.registered = true
-			logging.Recovered("probe.epoch")
-			logging.Recovered("probe.ack_wait." + p.Action)
-			delete(m.messages, r.ID)
-		} else if r.Result == "epoch_conflict" {
-			m.lastError = "epoch_conflict"
-			logging.Failure("probe.epoch", "error_code", "epoch_conflict")
-			m.registered = false
-			delete(m.messages, r.ID)
-			m.config.Revision = ""
-		}
-	} else if p.Action == "applied" {
-		if r.Result == "config_stale" {
-			m.config.Revision, m.registered, m.lastError = "", false, r.Result
-		}
-		logging.Recovered("probe.ack_wait." + p.Action)
-		delete(m.messages, r.ID)
-	} else if p.Action == "report" {
-		if (r.Result == "accepted" || r.Result == "duplicate") && r.Epoch == m.epoch && r.Sequence == strconv.FormatUint(m.sequence, 10) {
-			delete(m.messages, r.ID)
-			m.held = ""
-			m.lastError = ""
-			logging.Recovered("probe.ack")
-			logging.Recovered("probe.ack_wait." + p.Action)
-			logging.Recovered("probe.backpressure")
-		} else if r.Result == "config_stale" || r.Result == "epoch_conflict" || r.Result == "rejected" {
-			m.lastError = r.Result
-			logging.Failure("probe.ack", "error_code", r.Result)
-			m.registered = false
-			m.config.Revision = ""
-			delete(m.messages, r.ID)
-		} else if r.Result == "backpressure" {
-			logging.Failure("probe.backpressure", "error_code", "controller_backpressure")
-		}
-	}
-}
-func (m *Manager) State() map[string]any {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return map[string]any{"version": ProtocolVersion, "revision": m.config.Revision, "report_epoch": m.epoch, "sequence": strconv.FormatUint(m.sequence, 10), "registered": m.registered, "error_code": m.lastError}
-}
-
-// Routes serve the Pull fallback of the probe stream; WebSocket delivers the same messages.
-func (m *Manager) Routes() []httpapi.Route {
-	return []httpapi.Route{
-		{Method: http.MethodGet, Path: "/api/v1/probe", Handler: m.handleState},
-		{Method: http.MethodPost, Path: "/api/v1/probe", Handler: m.handleMessage},
-	}
-}
-
-func (m *Manager) handleState(w http.ResponseWriter, _ *http.Request) {
-	httpapi.JSON(w, http.StatusOK, map[string]any{"capabilities": m.Capabilities(), "pending": m.Pending(false), "state": m.State()})
-}
-
-func (m *Manager) handleMessage(w http.ResponseWriter, r *http.Request) {
-	var message Message
-	if strictjson.Decode(r.Body, 2*1024*1024, &message) != nil {
-		httpapi.Error(w, 400, "invalid request")
-		return
-	}
-	if message.Action == "config" {
-		cfg, err := DecodeConfig(message.Payload)
-		if err != nil || m.ApplyConfig(cfg) != nil {
-			httpapi.Error(w, 400, "invalid config")
-			return
-		}
-	} else if message.Action == "epoch_result" || message.Action == "applied_result" || message.Action == "report_result" {
-		m.HandleResult(message.Payload)
-	} else {
-		httpapi.Error(w, 400, "unknown probe action")
-		return
-	}
-	httpapi.JSON(w, http.StatusOK, map[string]any{})
+	m.last = sentReport{}
+	return refresh
 }

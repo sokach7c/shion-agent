@@ -33,8 +33,7 @@ type WSRPCReplyPayload struct {
 	Error     string          `json:"-"`
 }
 
-// HTTP and WS execute the same handlers and authorization. No network-supplied
-// bypass header can turn a public HTTP request into an authenticated RPC.
+// Only authenticated WebSocket sessions dispatch into the in-process handler.
 func (c *Client) handleRPCCall(parent context.Context, p *peer, call WSRPCCallPayload) {
 	parent = logging.WithOperation(parent, call.RequestID)
 	started := time.Now()
@@ -71,7 +70,7 @@ func (c *Client) handleRPCCall(parent context.Context, p *peer, call WSRPCCallPa
 		timeout = 6 * time.Minute
 	}
 	if call.TimeoutMs > 0 {
-		// Honor the controller's operation deadline in both transport modes,
+		// Honor the controller's operation deadline,
 		// while bounding authenticated RPC work to the lifecycle maximum.
 		timeout = time.Duration(min(call.TimeoutMs, int(6*time.Minute/time.Millisecond))) * time.Millisecond
 	}

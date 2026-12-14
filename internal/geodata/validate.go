@@ -1,6 +1,9 @@
 package geodata
 
 import (
+	"bufio"
+	"encoding/binary"
+	"io"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -10,7 +13,7 @@ import (
 
 // Validate the DAT wire format without materializing millions of protobuf objects.
 // Xray uses entry=1, category=1, records=2; an HTML error page must never replace it.
-func categories(path, kind string) (map[string]bool, error) {
+func categories(path, kind string, digest io.Writer) (map[string]bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -18,25 +21,38 @@ func categories(path, kind string) (map[string]bool, error) {
 	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytes {
 		return nil, failure("invalid_data")
 	}
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer file.Close()
+	var src io.Reader = io.LimitReader(file, maxBytes+1)
+	if digest != nil {
+		src = io.TeeReader(src, digest)
+	}
+	reader := bufio.NewReaderSize(src, 64<<10)
 	categories := map[string]bool{}
-	for len(data) > 0 {
-		number, wire, n := protowire.ConsumeTag(data)
-		if n < 0 || number <= 0 {
+	// Reuse the largest category buffer instead of loading the whole DAT.
+	var buffer []byte
+	for {
+		tag, err := binary.ReadUvarint(reader)
+		if err == io.EOF {
+			break
+		}
+		if err != nil || tag != protowire.EncodeTag(1, protowire.BytesType) {
 			return nil, failure("invalid_data")
 		}
-		data = data[n:]
-		if number != 1 || wire != protowire.BytesType {
+		size, err := binary.ReadUvarint(reader)
+		if err != nil || size > uint64(info.Size()) {
 			return nil, failure("invalid_data")
 		}
-		entry, n := protowire.ConsumeBytes(data)
-		if n < 0 {
+		if cap(buffer) < int(size) {
+			buffer = make([]byte, size)
+		}
+		entry := buffer[:size]
+		if _, err := io.ReadFull(reader, entry); err != nil {
 			return nil, failure("invalid_data")
 		}
-		data = data[n:]
 		code := ""
 		for len(entry) > 0 {
 			field, typ, n := protowire.ConsumeTag(entry)

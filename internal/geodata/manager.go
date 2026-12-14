@@ -95,24 +95,21 @@ func New(ctx context.Context, root string, install func(string, string, string) 
 		state.State = "missing"
 		state.Error = ""
 		path := filepath.Join(root, kind+".dat")
-		codes, err := categories(path, kind)
+		h := sha256.New()
+		codes, err := categories(path, kind, h)
 		if err == nil {
 			m.categories[kind] = codes
-			hash, err := digest(path)
-			if err == nil {
-				if hash != state.Hash {
-					state.Source = ""
-					state.FetchHash = ""
-					state.Refresh = ""
-					state.Checked = ""
-					state.ETag, state.LastModified = "", ""
-				}
-				state.Hash = hash
-				state.Ready = true
-				state.State = "ready"
-			} else {
-				slog.Warn("GEO data digest failed on startup", "event", "geodata.invalid", "kind", kind, "cause", logging.Cause(err))
+			hash := hex.EncodeToString(h.Sum(nil))
+			if hash != state.Hash {
+				state.Source = ""
+				state.FetchHash = ""
+				state.Refresh = ""
+				state.Checked = ""
+				state.ETag, state.LastModified = "", ""
 			}
+			state.Hash = hash
+			state.Ready = true
+			state.State = "ready"
 		} else if _, statErr := os.Lstat(path); statErr == nil {
 			slog.Warn("GEO data file invalid on startup", "event", "geodata.invalid", "kind", kind, "cause", logging.Cause(err))
 		}
@@ -303,7 +300,7 @@ func (m *Manager) Configure(c Config) error {
 	if force {
 		for kind, raw := range map[string]string{"geoip": c.GeoIP, "geosite": c.GeoSite} {
 			state := m.files[kind]
-			// A completed refresh_id acknowledges repeated HTTP/Pull delivery.
+			// A completed refresh_id acknowledges repeated delivery.
 			if raw != "" && (c.Refresh == "" || state.Refresh != c.Refresh || !state.Ready || !sourceMatches(state.Source, raw) || state.State == "error") {
 				m.manualRequested[kind] = true
 			}
@@ -471,8 +468,12 @@ func (m *Manager) update(ctx context.Context, c Config, kind, raw string) error 
 	m.mu.Unlock()
 	etag, modified := "", ""
 	// Validators apply only to this source and a verified local file.
+	destination := filepath.Join(m.root, kind+".dat")
+	var verified os.FileInfo
 	if previous.Ready {
-		if actual, e := digest(filepath.Join(m.root, kind+".dat")); e != nil || actual != previous.Hash {
+		verified, _ = os.Lstat(destination)
+		if actual, e := digest(destination); e != nil || actual != previous.Hash {
+			verified = nil
 			m.mu.Lock()
 			state := m.files[kind]
 			state.Ready, state.Matches = false, false
@@ -492,14 +493,11 @@ func (m *Manager) update(ctx context.Context, c Config, kind, raw string) error 
 	hash := previous.Hash
 	var codes map[string]bool
 	if !downloaded.NotModified {
-		codes, err = categories(temporary, kind)
+		codes, err = categories(temporary, kind, nil)
 		if err != nil {
 			return logging.Stage("validate_data", err)
 		}
-		hash, err = digest(temporary)
-		if err != nil {
-			return err
-		}
+		hash = downloaded.Hash
 	}
 	if err = ctx.Err(); err != nil {
 		return err
@@ -516,19 +514,23 @@ func (m *Manager) update(ctx context.Context, c Config, kind, raw string) error 
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	destination := filepath.Join(m.root, kind+".dat")
-	actual, diskErr := digest(destination)
-	if diskErr != nil || actual != hash {
+	currentFile, _ := os.Lstat(destination)
+	unchanged := verified != nil && currentFile != nil && os.SameFile(verified, currentFile) && verified.Size() == currentFile.Size() && verified.ModTime() == currentFile.ModTime()
+	if !unchanged || previous.Hash != hash {
 		if downloaded.NotModified {
 			m.checkInstalled(kind)
 			return failure("invalid_data")
 		}
+		candidate, err := os.Lstat(temporary)
+		if err != nil {
+			return err
+		}
 		if err = m.install(kind, temporary, destination); err != nil {
-			// A failed rollback must not advertise the prior file as still usable.
 			m.checkInstalled(kind)
 			return logging.Stage("install_data", err)
 		}
-		if actual, err := digest(destination); err != nil || actual != hash {
+		installed, err := os.Lstat(destination)
+		if err != nil || !os.SameFile(candidate, installed) || candidate.Size() != installed.Size() || candidate.ModTime() != installed.ModTime() {
 			m.checkInstalled(kind)
 			return failure("invalid_data")
 		}

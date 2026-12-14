@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +17,6 @@ import (
 
 func websocketPair(t *testing.T) (*peer, *peer, context.CancelFunc) {
 	t.Helper()
-	agent, master := sessionPair(t)
 	incoming := make(chan *websocket.Conn, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upgrader := websocket.Upgrader{}
@@ -36,8 +34,8 @@ func websocketPair(t *testing.T) (*peer, *peer, context.CancelFunc) {
 	other := <-incoming
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); conn.Close(); other.Close() })
-	p := &peer{conn: conn, session: agent, pending: make(map[string]chan syncReply), done: ctx.Done()}
-	masterPeer := &peer{conn: other, session: master}
+	p := &peer{conn: conn, pending: make(map[string]chan syncReply), done: ctx.Done()}
+	masterPeer := &peer{conn: other}
 	go func() {
 		for {
 			msg, err := p.receive()
@@ -55,11 +53,6 @@ func TestWSExchangeCorrelatesRepliesWithoutHTTP(t *testing.T) {
 	p, controller, _ := websocketPair(t)
 	c := newTestClient(t, &config.Config{})
 	c.wsPeer = p
-	var httpCalls atomic.Int32
-	c.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-		httpCalls.Add(1)
-		return nil, errors.New("unexpected HTTP")
-	})
 	errorsCh := make(chan error, 1)
 	go func() {
 		replies := make([]map[string]any, 0, 2)
@@ -109,8 +102,8 @@ func TestWSExchangeCorrelatesRepliesWithoutHTTP(t *testing.T) {
 	p.pendingMu.Lock()
 	remaining := len(p.pending)
 	p.pendingMu.Unlock()
-	if remaining != 0 || httpCalls.Load() != 0 || c.httpSession != nil {
-		t.Fatal("pending request leaked or HTTP session created")
+	if remaining != 0 {
+		t.Fatal("pending request leaked")
 	}
 }
 

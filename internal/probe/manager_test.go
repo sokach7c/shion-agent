@@ -6,32 +6,21 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"reflect"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sokach7c/shion-agent/internal/logging"
 )
 
-func TestLocalDialFailureAndStaleConfig(t *testing.T) {
+func TestLocalDialFailure(t *testing.T) {
 	for cause, want := range map[error]string{syscall.EMFILE: "socket_failed", syscall.ENOBUFS: "socket_failed", syscall.EPERM: "permission_denied", context.Canceled: "round_timeout", syscall.ETIMEDOUT: ""} {
 		if got := tcpFailure(&net.OpError{Op: "dial", Err: cause}); got != want {
 			t.Fatal(cause, got)
 		}
-	}
-	manager := testManager(t)
-	if err := manager.ApplyConfig(testConfig()); err != nil {
-		t.Fatal(err)
-	}
-	register(t, manager)
-	manager.HandleResult(encode(t, resultFor(t, messageFor(t, manager, "applied"), "config_stale")))
-	if manager.State()["revision"] != "" || manager.State()["registered"] != false || len(manager.Pending(false)) != 0 {
-		t.Fatal(manager.State())
 	}
 }
 
@@ -60,35 +49,21 @@ func encode(t *testing.T, value any) json.RawMessage {
 	return data
 }
 
-func messageFor(t *testing.T, m *Manager, action string) Message {
+func readReport(t *testing.T, data json.RawMessage) Report {
 	t.Helper()
-	for _, message := range m.Pending(false) {
-		if message.Action == action {
-			return message
-		}
-	}
-	t.Fatalf("missing pending %s: %+v", action, m.Pending(false))
-	return Message{}
-}
-
-func resultFor(t *testing.T, message Message, result string) map[string]any {
-	t.Helper()
-	var data map[string]any
-	if err := json.Unmarshal(message.Payload, &data); err != nil {
+	var report Report
+	if err := json.Unmarshal(data, &report); err != nil {
 		t.Fatal(err)
 	}
-	return map[string]any{
-		"version": ProtocolVersion, "request_id": data["request_id"], "result": result,
-		"report_epoch": data["report_epoch"], "sequence": data["sequence"],
+	if report.Epoch == "" || report.RequestID == "" || bytes.Contains(data, []byte(`"sequence"`)) {
+		t.Fatal("invalid report envelope", string(data))
 	}
+	return report
 }
 
-func register(t *testing.T, m *Manager) {
+func resultFor(t *testing.T, report Report, result string) json.RawMessage {
 	t.Helper()
-	m.HandleResult(encode(t, resultFor(t, messageFor(t, m, "epoch"), "registered")))
-	if m.State()["registered"] != true {
-		t.Fatalf("epoch not registered: %v", m.State())
-	}
+	return encode(t, map[string]any{"version": ProtocolVersion, "request_id": report.RequestID, "result": result})
 }
 
 func readyManager(t *testing.T) *Manager {
@@ -97,18 +72,13 @@ func readyManager(t *testing.T) *Manager {
 	if err := m.ApplyConfig(testConfig()); err != nil {
 		t.Fatal(err)
 	}
-	register(t, m)
-	m.HandleResult(encode(t, resultFor(t, messageFor(t, m, "applied"), "accepted")))
 	return m
 }
 
-func sample(t *testing.T, m *Manager) Message {
-	t.Helper()
+func recordSample(m *Manager) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.record("memory", Snapshot{At: time.Now(), Values: map[string][]Point{"memory.used": {good("42", nil)}}})
-	m.mu.Unlock()
-	m.freeze()
-	return messageFor(t, m, "report")
 }
 
 func TestConfigValidation(t *testing.T) {
@@ -130,7 +100,6 @@ func TestConfigValidation(t *testing.T) {
 		{"missing_group", func(c *Config) { delete(c.Groups, "system") }},
 		{"extra_group", func(c *Config) { c.Groups["unknown"] = false }},
 		{"user_without_xray", func(c *Config) { c.UserDetails = true }},
-		{"invalid_epoch", func(c *Config) { value := "invalid"; c.Epoch = &value }},
 		{"one_target", func(c *Config) { c.Groups["probe"] = true; c.Targets = probeTargetsFixture()[:1] }},
 		{"four_targets", func(c *Config) {
 			c.Groups["probe"] = true
@@ -156,7 +125,7 @@ func TestConfigValidation(t *testing.T) {
 			if err := m.ApplyConfig(cfg); err == nil {
 				t.Fatal("invalid configuration accepted")
 			}
-			if m.State()["revision"] != "" || len(m.Pending(false)) != 0 {
+			if m.NextReport() != nil || m.epoch != "" {
 				t.Fatal("invalid configuration mutated stream")
 			}
 		})
@@ -196,178 +165,84 @@ func TestDecodeConfigRejectsUnknownAndTrailingData(t *testing.T) {
 	}
 }
 
-func TestRevisionReuseConflictAndControllerEpochRecovery(t *testing.T) {
-	for _, missing := range []bool{true, false} {
-		name := "changed_epoch"
-		if missing {
-			name = "missing_epoch"
+func TestNewRevisionStartsReportingWithoutRegistration(t *testing.T) {
+	m := readyManager(t)
+	first := readReport(t, m.NextReport())
+	if first.Revision != "101" || len(first.Points) != 0 {
+		t.Fatal("disabled groups did not confirm configuration", first)
+	}
+	cfg := testConfig()
+	cfg.RequestID = "another-request"
+	if err := m.ApplyConfig(cfg); err != nil || m.epoch != first.Epoch || m.NextReport() != nil {
+		t.Fatal("identical config started a new epoch", err)
+	}
+	cfg.ReportIntervalSeconds++
+	if err := m.ApplyConfig(cfg); err == nil || m.epoch != first.Epoch {
+		t.Fatal("conflicting revision accepted")
+	}
+	cfg.Revision = "102"
+	if err := m.ApplyConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	second := readReport(t, m.NextReport())
+	if second.Epoch == first.Epoch || second.Revision != "102" {
+		t.Fatal(second)
+	}
+	if m.HandleResult(resultFor(t, first, "config_stale")) || !m.HandleResult(resultFor(t, second, "config_stale")) {
+		t.Fatal("only the current stale report should request a refresh")
+	}
+}
+
+func TestBackpressureRetriesFreshReportAndExpiresOldBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := readyManager(t)
+		recordSample(m)
+		first := m.NextReport()
+		report := readReport(t, first)
+		for range 2 {
+			m.HandleResult(resultFor(t, report, "backpressure"))
+			time.Sleep(retryDelay - time.Second)
+			if m.NextReport() != nil {
+				t.Fatal("ignored backpressure")
+			}
+			time.Sleep(time.Second)
+			if !bytes.Equal(m.NextReport(), first) {
+				t.Fatal("retry lost samples")
+			}
 		}
-		t.Run(name, func(t *testing.T) {
-			m := readyManager(t)
-			report := sample(t, m)
-			before := m.State()
-			epoch := before["report_epoch"].(string)
-			cfg := testConfig()
-			cfg.RequestID, cfg.Epoch = "new-config-request", &epoch
-			if err := m.ApplyConfig(cfg); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(before, m.State()) || !reflect.DeepEqual(report, messageFor(t, m, "report")) {
-				t.Fatal("identical revision reset pending report")
-			}
-			cfg.SystemIntervalSeconds++
-			if err := m.ApplyConfig(cfg); err == nil {
-				t.Fatal("conflicting revision accepted")
-			}
-			if !reflect.DeepEqual(before, m.State()) {
-				t.Fatal("conflict mutated stream")
-			}
-			cfg.SystemIntervalSeconds--
-			other := "00000000-0000-4000-8000-000000000001"
-			cfg.Epoch = &other
-			if missing {
-				cfg.Epoch = nil
-			}
-			if err := m.ApplyConfig(cfg); err != nil {
-				t.Fatal(err)
-			}
-			state := m.State()
-			if state["report_epoch"] == epoch || state["registered"] != false || state["sequence"] != "0" || state["revision"] != cfg.Revision {
-				t.Fatalf("stream was not renewed: %v", state)
-			}
-			if m.held != "" || len(m.Pending(false)) != 1 {
-				t.Fatal("old in-flight report survived renewal")
-			}
-			var request struct {
-				Expected *string `json:"expected_epoch"`
-			}
-			if err := json.Unmarshal(messageFor(t, m, "epoch").Payload, &request); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(request.Expected, cfg.Epoch) {
-				t.Fatalf("wrong compare-and-set epoch: %+v", request)
-			}
-			register(t, m)
-		})
-	}
+		m.HandleResult(resultFor(t, report, "backpressure"))
+		time.Sleep(retryDelay)
+		recordSample(m)
+		next := readReport(t, m.NextReport())
+		if next.RequestID == report.RequestID || len(next.Points) != 1 || next.Points[0].At == report.Points[0].At {
+			t.Fatal("old batch retained after expiry", next)
+		}
+	})
 }
 
-func TestEpochRegistrationAndConflict(t *testing.T) {
-	m := testManager(t)
-	if err := m.ApplyConfig(testConfig()); err != nil {
-		t.Fatal(err)
-	}
-	message := messageFor(t, m, "epoch")
-	ack := resultFor(t, message, "registered")
-	ack["report_epoch"] = "wrong"
-	m.HandleResult(encode(t, ack))
-	if m.State()["registered"] != false || len(m.Pending(false)) != 2 {
-		t.Fatal("wrong epoch registered")
-	}
-	m.HandleResult(encode(t, resultFor(t, message, "epoch_conflict")))
-	if state := m.State(); state["revision"] != "" || state["error_code"] != "epoch_conflict" || state["registered"] != false {
-		t.Fatalf("epoch conflict did not invalidate configuration: %v", state)
-	}
-	oldEpoch := m.State()["report_epoch"]
-	if err := m.ApplyConfig(testConfig()); err != nil {
-		t.Fatal(err)
-	}
-	if m.State()["report_epoch"] == oldEpoch {
-		t.Fatal("epoch was reused after conflict")
-	}
-	register(t, m)
-}
-
-func TestReportAcknowledgements(t *testing.T) {
-	for _, result := range []string{"accepted", "duplicate", "backpressure", "config_stale", "epoch_conflict", "rejected"} {
-		t.Run(result, func(t *testing.T) {
-			m := readyManager(t)
-			report := sample(t, m)
-			m.freeze()
-			if len(m.Pending(false)) != 1 || m.State()["sequence"] != "1" {
-				t.Fatal("more than one in-flight report")
+func TestLostAndMalformedRepliesDoNotBlockSampling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := readyManager(t)
+		recordSample(m)
+		first := readReport(t, m.NextReport())
+		for _, invalid := range []json.RawMessage{json.RawMessage(`{`), resultFor(t, first, "unexpected"), json.RawMessage(`{"version":5,"request_id":"other","result":"config_stale"}`)} {
+			if m.HandleResult(invalid) {
+				t.Fatal("invalid reply requested configuration")
 			}
-			m.HandleResult(encode(t, resultFor(t, report, result)))
-			switch result {
-			case "accepted", "duplicate":
-				if m.held != "" || len(m.Pending(false)) != 0 || m.State()["registered"] != true {
-					t.Fatal("ACK did not release report")
-				}
-				ack := resultFor(t, sample(t, m), "accepted")
-				if ack["sequence"] != "2" {
-					t.Fatalf("sequence did not advance: %v", ack)
-				}
-				m.HandleResult(encode(t, resultFor(t, report, result)))
-				if len(m.Pending(false)) != 1 {
-					t.Fatal("old ACK removed new report")
-				}
-			case "backpressure":
-				if !reflect.DeepEqual(report, messageFor(t, m, "report")) || m.State()["sequence"] != "1" || m.State()["registered"] != true {
-					t.Fatal("backpressure discarded or changed report")
-				}
-				m.HandleResult(encode(t, resultFor(t, report, "accepted")))
-				if m.held != "" {
-					t.Fatal("report could not be acknowledged after backpressure")
-				}
-			default:
-				if state := m.State(); state["revision"] != "" || state["registered"] != false || state["error_code"] != result || len(m.Pending(false)) != 0 {
-					t.Fatalf("stream not invalidated: %v", state)
-				}
-				m.freeze()
-				if len(m.Pending(false)) != 0 {
-					t.Fatal("invalidated stream emitted another report")
-				}
-				if err := m.ApplyConfig(testConfig()); err != nil {
-					t.Fatal(err)
-				}
-				register(t, m)
-				if m.State()["sequence"] != "0" || m.held != "" {
-					t.Fatal("reconfiguration did not reset report state")
-				}
-			}
-		})
-	}
-}
-
-func TestInvalidReportEnvelopesLeavePendingReportIntact(t *testing.T) {
-	m := readyManager(t)
-	report := sample(t, m)
-	for _, change := range []map[string]any{
-		{"version": 4}, {"version": "5"}, {"request_id": "unknown"}, {"result": "nonsense"},
-		{"result": "registered"}, {"report_epoch": "wrong"}, {"sequence": "0"}, {"sequence": "01"},
-	} {
-		t.Run(string(encode(t, change)), func(t *testing.T) {
-			ack := resultFor(t, report, "accepted")
-			for key, value := range change {
-				ack[key] = value
-			}
-			m.HandleResult(encode(t, ack))
-			if !reflect.DeepEqual(report, messageFor(t, m, "report")) || m.State()["sequence"] != "1" {
-				t.Fatal("invalid ACK changed pending report")
-			}
-		})
-	}
-	m.HandleResult(json.RawMessage(`{`))
-	if !reflect.DeepEqual(report, messageFor(t, m, "report")) {
-		t.Fatal("malformed JSON removed report")
-	}
-}
-
-func TestPendingRetransmissionKeepsEnvelopeAndSequence(t *testing.T) {
-	m := readyManager(t)
-	report := sample(t, m)
-	if len(m.Pending(true)) != 1 || len(m.Pending(false)) != 0 {
-		t.Fatal("ACK wait did not throttle transmission")
-	}
-	m.mu.Lock()
-	m.messages[m.held].Next = time.Now().Add(-time.Second)
-	m.mu.Unlock()
-	if retry := m.Pending(true); len(retry) != 1 || !reflect.DeepEqual(retry[0], report) {
-		t.Fatalf("retry envelope changed: %+v", retry)
-	}
-	if m.State()["sequence"] != "1" || m.AckTimeout() != 20*time.Second {
-		t.Fatal("retry advanced sequence or changed ACK timeout")
-	}
+		}
+		time.Sleep(5 * time.Second)
+		recordSample(m)
+		second := readReport(t, m.NextReport())
+		if second.RequestID == first.RequestID || second.Epoch != first.Epoch || len(second.Points) != 1 {
+			t.Fatal("new samples blocked", second)
+		}
+		m.HandleResult(resultFor(t, first, "backpressure"))
+		m.HandleResult(resultFor(t, second, "accepted"))
+		time.Sleep(retryDelay)
+		if m.NextReport() != nil {
+			t.Fatal("accepted report was retried")
+		}
+	})
 }
 
 func TestQueueOverflowEvictsOldestAndReportsLoss(t *testing.T) {
@@ -394,14 +269,10 @@ func TestQueueOverflowEvictsOldestAndReportsLoss(t *testing.T) {
 			} else if len(m.queue) != 1 || m.queueBytes != fresh.Bytes || m.queue[0].Group != "xray" {
 				t.Fatalf("incorrect FIFO eviction: %+v (%d bytes)", m.queue, m.queueBytes)
 			}
-			if m.lastError != "buffer_overflow" || m.queueErrors["network"].Error != "buffer_overflow" || !m.dirty {
+			if m.queueErrors["network"].Error != "buffer_overflow" || !m.dirty {
 				t.Fatal("overflow not surfaced")
 			}
-			m.freeze()
-			var report Report
-			if err := json.Unmarshal(messageFor(t, m, "report").Payload, &report); err != nil {
-				t.Fatal(err)
-			}
+			report := readReport(t, m.NextReport())
 			if report.Groups["network"].Error != "buffer_overflow" {
 				t.Fatal("overflow missing from wire report")
 			}
@@ -462,85 +333,6 @@ func TestDisappearingObjectsClearOnlyTheirCollectorBaselines(t *testing.T) {
 	}
 }
 
-func serve(m *Manager, method string, body []byte) *httptest.ResponseRecorder {
-	mux := http.NewServeMux()
-	for _, route := range m.Routes() {
-		mux.HandleFunc(route.Method+" "+route.Path, route.Handler)
-	}
-	recorder := httptest.NewRecorder()
-	mux.ServeHTTP(recorder, httptest.NewRequest(method, "/api/v1/probe", strings.NewReader(string(body))))
-	return recorder
-}
-
-func postMessage(t *testing.T, m *Manager, action string, payload any) *httptest.ResponseRecorder {
-	t.Helper()
-	return serve(m, http.MethodPost, encode(t, Message{Action: action, Payload: encode(t, payload)}))
-}
-
-func TestServeHTTPConfigurationAndAcknowledgementFlow(t *testing.T) {
-	m := testManager(t)
-	response := serve(m, http.MethodGet, nil)
-	var view struct {
-		Capabilities []string       `json:"capabilities"`
-		Pending      []Message      `json:"pending"`
-		State        map[string]any `json:"state"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &view); err != nil {
-		t.Fatal(err)
-	}
-	if response.Code != 200 || response.Header().Get("Content-Type") != "application/json" || !reflect.DeepEqual(view.Capabilities, []string{"system", "network", "probe", "xray", "user_inbound"}) || len(view.Pending) != 0 || view.State["registered"] != false {
-		t.Fatalf("invalid GET response: %s", response.Body.String())
-	}
-	if response = postMessage(t, m, "config", testConfig()); response.Code != 200 || strings.TrimSpace(response.Body.String()) != "{}" {
-		t.Fatalf("config failed: %d %s", response.Code, response.Body.String())
-	}
-	for _, step := range []struct{ action, result string }{{"epoch", "registered"}, {"applied", "accepted"}} {
-		response = postMessage(t, m, step.action+"_result", resultFor(t, messageFor(t, m, step.action), step.result))
-		if response.Code != 200 {
-			t.Fatalf("%s: %d %s", step.action, response.Code, response.Body.String())
-		}
-	}
-	report := sample(t, m)
-	response = serve(m, http.MethodGet, nil)
-	if err := json.Unmarshal(response.Body.Bytes(), &view); err != nil {
-		t.Fatal(err)
-	}
-	if len(view.Pending) != 1 || view.Pending[0].Action != "report" || view.State["sequence"] != "1" || len(m.Pending(false)) != 1 {
-		t.Fatal("GET omitted or consumed pending report")
-	}
-	response = postMessage(t, m, "report_result", resultFor(t, report, "accepted"))
-	if response.Code != 200 || len(m.Pending(false)) != 0 || m.held != "" {
-		t.Fatalf("report ACK failed: %d %s", response.Code, response.Body.String())
-	}
-}
-
-func TestServeHTTPRejectsInvalidInputAndMethods(t *testing.T) {
-	m := testManager(t)
-	badConfig := testConfig()
-	badConfig.ReportIntervalSeconds = 0
-	for _, body := range [][]byte{
-		[]byte("{"), []byte("[]"), []byte(strings.Repeat(" ", 2*1024*1024) + "{}"),
-		encode(t, Message{Action: "unknown", Payload: json.RawMessage(`{}`)}),
-		encode(t, Message{Action: "config", Payload: encode(t, badConfig)}),
-		encode(t, Message{Action: "config", Payload: json.RawMessage(`{"unknown":1}`)}),
-	} {
-		response := serve(m, http.MethodPost, body)
-		if response.Code != 400 {
-			t.Fatalf("bad input returned %d: %s", response.Code, response.Body.String())
-		}
-		var failure map[string]any
-		if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil || failure["error"] == nil || failure["code"] == nil {
-			t.Fatalf("missing error envelope: %s", response.Body.String())
-		}
-	}
-	// HEAD is answered by the GET route, as for any Go ServeMux pattern.
-	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions} {
-		if response := serve(m, method, nil); response.Code != 405 {
-			t.Errorf("%s returned %d", method, response.Code)
-		}
-	}
-}
-
 type externalReaderFunc func(context.Context, string) Snapshot
 
 func (f externalReaderFunc) ReadMetrics(ctx context.Context, group string) Snapshot {
@@ -563,7 +355,6 @@ func TestExternalReaderMetricsReachReportAndStopCleanly(t *testing.T) {
 	if err := m.ApplyConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	register(t, m)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		m.mu.Lock()
@@ -577,11 +368,10 @@ func TestExternalReaderMetricsReachReportAndStopCleanly(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	m.freeze()
-	var report Report
-	if err := json.Unmarshal(messageFor(t, m, "report").Payload, &report); err != nil {
-		t.Fatal(err)
-	}
+	m.mu.Lock()
+	m.nextReport = time.Time{}
+	m.mu.Unlock()
+	report := readReport(t, m.NextReport())
 	found := map[string]bool{}
 	for _, point := range report.Points {
 		if strings.HasSuffix(point.Name, ".total") {
@@ -701,5 +491,34 @@ func TestNoObservationsDoesNotWarnAndClearsPriorFailure(t *testing.T) {
 	}
 	if !strings.Contains(out, "Operation recovered") {
 		t.Fatalf("prior failure was not recovered on idle transition: %s", out)
+	}
+}
+
+func TestReportBacklogDrainsWithoutWaitingForReply(t *testing.T) {
+	m := readyManager(t)
+	for range 2 {
+		m.queue = append(m.queue, batch{At: time.Now(), Points: []Point{good("1", nil)}, Bytes: MaxReportBytes / 2})
+		m.queueBytes += MaxReportBytes / 2
+	}
+	first := readReport(t, m.NextReport())
+	second := readReport(t, m.NextReport())
+	if first.RequestID == second.RequestID || len(first.Points) != 1 || len(second.Points) != 1 || m.queueBytes != 0 {
+		t.Fatal("backlog did not drain")
+	}
+}
+
+func TestUserChurnPreservesHostSamples(t *testing.T) {
+	m := readyManager(t)
+	for _, group := range []string{"system", "network", "probe"} {
+		m.queue = append(m.queue, batch{At: time.Now(), Bytes: 256, Group: group})
+		m.queueBytes += 256
+	}
+	for range 8 {
+		m.queue = append(m.queue, batch{At: time.Now(), Bytes: 1 << 20, Group: "user_inbound"})
+		m.queueBytes += 1 << 20
+	}
+	m.expireQueue()
+	if len(m.queue) != 10 || m.queueBytes > maxQueueBytes || len(m.queueErrors) != 1 || m.queueErrors["user_inbound"].Error != "buffer_overflow" {
+		t.Fatal(m.queueBytes, m.queueErrors)
 	}
 }

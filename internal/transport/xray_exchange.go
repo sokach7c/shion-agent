@@ -18,10 +18,9 @@ type syncReply struct {
 	Error string `json:"error,omitempty"`
 }
 
-// Waiters belong to one authenticated connection. Never replay an ambiguous
-// exchange on HTTP; the next sync cycle reconciles durable state and receipts.
+// Waiters belong to one authenticated connection and end with it.
 func (p *peer) exchangeXray(parent context.Context, payload []byte) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(parent, DefaultHTTPClientTimeout)
+	ctx, cancel := context.WithTimeout(parent, ExchangeTimeout)
 	defer cancel()
 	id := requestID()
 	replies := make(chan syncReply, 1)

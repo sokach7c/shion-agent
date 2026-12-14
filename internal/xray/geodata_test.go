@@ -83,8 +83,15 @@ func TestGeodataDemandIncludesPendingCachedAndAuthorization(t *testing.T) {
 	m.state.Publication = nil
 	m.state.Pending = nil
 	m.mu.Unlock()
-	grant := Authorization{Revision: "4", OfflineTolerance: 60, LedgerGeneration: m.policies.Report()["generation"].(string),
-		Configurations: map[string][]AuthorizedInbound{"3": {{Policies: []policy.Policy{{IPFilter: policy.SourceFilter{Mode: "deny", Entries: []string{"geoip:cn"}}}}}}}}
+	now := time.Now().UTC()
+	account := policy.Policy{
+		UserID: "1", UserUUID: "alice", InboundID: "2", Tag: "in", Email: "shion:alice",
+		StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000,
+		BillingFactor: 1, Direction: "total", ResetDay: 1, ResetSequence: "0",
+		IPFilter: policy.SourceFilter{Mode: "deny", Entries: []string{"geoip:cn"}},
+	}
+	grant := Authorization{Revision: "4", OfflineTolerance: 60,
+		Entries: []AuthorizedInbound{{Tag: account.Tag, Protocol: "vless", Policies: []policy.Policy{account}}}}
 	if err := m.AcceptAuthorization(context.Background(), grant); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +99,7 @@ func TestGeodataDemandIncludesPendingCachedAndAuthorization(t *testing.T) {
 		t.Fatal(got)
 	}
 	grant.Revision = "5"
-	grant.Configurations = map[string][]AuthorizedInbound{}
+	grant.Entries = []AuthorizedInbound{}
 	if err := m.AcceptAuthorization(context.Background(), grant); err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +128,7 @@ func TestSyncRequestsGeodataOnSameExchangeAndWakesToApply(t *testing.T) {
 	defer server.Close()
 	c := geodata.Config{Protocol: 1, Revision: "1", GeoIP: server.URL, GeoSite: server.URL + "/unused", Hours: 1, Auto: true}
 	p := publicationFor("2", `{"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","ip":["geoip:cn"],"outboundTag":"direct"}]}}`)
-	grant := Authorization{Revision: "3", OfflineTolerance: 60, LedgerGeneration: m.policies.Report()["generation"].(string), Configurations: map[string][]AuthorizedInbound{"2": {}}}
+	grant := Authorization{Revision: "3", OfflineTolerance: 60, Entries: []AuthorizedInbound{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
@@ -179,7 +186,6 @@ func TestSyncRequestsGeodataOnSameExchangeAndWakesToApply(t *testing.T) {
 	}
 	// A subsequent publication and grant no longer need GEO. Apply must clear demand.
 	grant.Revision = "4"
-	grant.Configurations["5"] = []AuthorizedInbound{}
 	if err := m.AcceptAuthorization(context.Background(), grant); err != nil {
 		t.Fatal(err)
 	}

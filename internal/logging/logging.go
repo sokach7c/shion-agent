@@ -190,34 +190,39 @@ func NewWriter(path string, console bool) (*Writer, error) {
 func (w *Writer) Write(data []byte) (int, error) { return w.write(data, false) }
 func (w *Writer) write(data []byte, important bool) (int, error) {
 	n := len(data)
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed {
+		return n, io.ErrClosedPipe
+	}
+	if w.DropIfFull(important) {
+		return n, nil
+	}
 	safe := []byte(Redact(string(data)))
 	// Redact before truncating so a cut credential or PEM block cannot escape.
 	if len(safe) > 32768 {
 		const suffix = " [truncated]\n"
 		safe = append(safe[:32768-len(suffix)], suffix...)
 	}
-	w.mu.RLock()
-	if w.closed {
-		w.mu.RUnlock()
-		return n, io.ErrClosedPipe
-	}
-	if !important && len(w.queue) >= cap(w.queue)-64 {
-		w.dropped.Add(1)
-		w.mu.RUnlock()
-		return n, nil
-	}
-	dropped := false
 	select {
 	case w.queue <- logRecord{data: safe}:
 	default:
 		w.dropped.Add(1)
-		dropped = true
-	}
-	w.mu.RUnlock()
-	if dropped && important {
-		_, _ = os.Stderr.Write(safe)
 	}
 	return n, nil
+}
+
+// Reserve queue space for errors. The writer aggregates overflow off the caller's path.
+func (w *Writer) DropIfFull(important bool) bool {
+	limit := cap(w.queue)
+	if !important {
+		limit -= 64
+	}
+	if len(w.queue) < limit {
+		return false
+	}
+	w.dropped.Add(1)
+	return true
 }
 func (w *Writer) Close() error {
 	w.mu.Lock()

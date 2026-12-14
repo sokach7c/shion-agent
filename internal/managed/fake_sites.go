@@ -84,7 +84,7 @@ func (m *FakeSites) Close() {
 	}
 }
 
-// operation routes one website request. Read-only status uses the lock-free snapshot
+// operation routes one website request. Status uses the lock-free snapshot
 // path; mutating actions rely on Service.execSem to serialize cross-instance checks
 // (including checkSiteSlot) so m.mu is never held across long downloads.
 func (m *FakeSites) operation(ctx context.Context, q fakeRequest) (map[string]any, error) {
@@ -102,11 +102,13 @@ func (m *FakeSites) operation(ctx context.Context, q fakeRequest) (map[string]an
 		if f == nil {
 			return map[string]any{"status": "confirmed", "running": false, "removed": true, "instance_id": q.InstanceID}, nil
 		}
-		result, err := f.statusResult()
-		if result != nil {
-			result["instance_id"] = q.InstanceID
+		snap := f.snap.Load()
+		if snap.broken {
+			return nil, fmt.Errorf("fake site state unavailable")
 		}
-		return result, err
+		result := snapshotResult("confirmed", *snap)
+		result["instance_id"] = q.InstanceID
+		return result, nil
 	}
 	m.mu.Lock()
 	if m.broken {
@@ -115,12 +117,7 @@ func (m *FakeSites) operation(ctx context.Context, q fakeRequest) (map[string]an
 	}
 	f := m.sites[q.InstanceID]
 	if f == nil {
-		switch q.Action {
-		case "receipt":
-			m.mu.Unlock()
-			return map[string]any{"status": "unknown", "instance_id": q.InstanceID}, nil
-		case "deploy", "remove":
-		default:
+		if q.Action != "deploy" && q.Action != "remove" {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("website instance missing")
 		}

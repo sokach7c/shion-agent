@@ -17,7 +17,7 @@ const (
 	MaxReportBytes  = 2 * 1024 * 1024
 	maxQueueBytes   = 8 * 1024 * 1024
 	maxQueueAge     = 60 * time.Second
-	ackTimeout      = 20 * time.Second
+	retryDelay      = 20 * time.Second
 )
 
 type Target struct {
@@ -29,7 +29,6 @@ type Config struct {
 	RequestID             string          `json:"request_id"`
 	Version               int             `json:"version"`
 	Revision              string          `json:"config_revision"`
-	Epoch                 *string         `json:"report_epoch"`
 	Groups                map[string]bool `json:"groups"`
 	UserDetails           bool            `json:"user_details"`
 	SpeedIntervalSeconds  int             `json:"speed_interval_seconds"`
@@ -78,17 +77,14 @@ type Report struct {
 	Version   int                `json:"version"`
 	RequestID string             `json:"request_id"`
 	Epoch     string             `json:"report_epoch"`
-	Sequence  string             `json:"sequence"`
 	Revision  string             `json:"config_revision"`
 	Points    []Point            `json:"points"`
 }
-type Message struct {
-	Action  string          `json:"action"`
-	Payload json.RawMessage `json:"payload"`
-}
-type pending struct {
-	Message
-	Next time.Time
+type sentReport struct {
+	id      string
+	payload json.RawMessage
+	retryAt time.Time
+	expires time.Time
 }
 type batch struct {
 	Points []Point

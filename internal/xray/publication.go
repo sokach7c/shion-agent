@@ -1,10 +1,13 @@
 package xray
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"sort"
 	"strings"
@@ -16,6 +19,22 @@ import (
 type PublicationNotice struct {
 	Revision string `json:"revision"`
 	Hash     string `json:"config_hash"`
+}
+
+func decompressConfig(data []byte) (string, error) {
+	reader, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	defer reader.Close()
+	plain, err := io.ReadAll(io.LimitReader(reader, MaxConfigBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(plain) > MaxConfigBytes {
+		return "", fmt.Errorf("invalid configuration size")
+	}
+	return string(plain), nil
 }
 
 // Notify queues an immutable target, never an execution. Repeated notices are safe.
@@ -248,7 +267,7 @@ func (m *Manager) applyPending(ctx context.Context) error {
 		}
 		return fmt.Errorf("%s", code)
 	}
-	if _, ok := m.state.Authorization.entriesFor(p.Revision); !ok || m.offline || !m.policies.Healthy() {
+	if m.state.Authorization == nil || m.offline || !m.policies.Healthy() {
 		m.mu.Unlock()
 		return nil
 	}

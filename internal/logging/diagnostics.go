@@ -97,7 +97,7 @@ func Requests(next http.Handler) http.Handler {
 	})
 }
 func Route(path string) string {
-	for _, p := range []string{"/api/v1/remote/xray/sync", "/api/v1/remote/heartbeat", "/api/v1/remote/disconnect", "/api/v1/remote/probe/", "/api/v1/xray/", "/api/v1/agent/", "/api/v1/logs", "/api/v1/logs/", "/api/v1/operations/", "/api/v1/probe"} {
+	for _, p := range []string{"/api/v1/xray/", "/api/v1/agent/", "/api/v1/logs", "/api/v1/logs/", "/api/v1/operations/"} {
 		if path == p || strings.HasSuffix(p, "/") && strings.HasPrefix(path, p) {
 			return strings.TrimSuffix(p, "/")
 		}

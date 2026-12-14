@@ -1,6 +1,6 @@
 // WireGuard-compatible X25519 key pair generation.
 //
-// WireGuard uses Curve25519 ECDH (the curve securechan uses), so
+// WireGuard uses Curve25519 ECDH, so
 // golang.org/x/crypto/curve25519 is reused directly: the private key is 32 random
 // bytes and the public key is its product with base point 9.
 //

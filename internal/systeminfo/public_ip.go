@@ -46,7 +46,7 @@ func (r *PublicIPResolver) Snapshot() (string, string) {
 
 func (r *PublicIPResolver) Changes() <-chan struct{} { return r.changes }
 
-// Run is owned by the Agent lifecycle, including pure Pull mode. Both workers
+// Run is owned by the Agent lifecycle. Both workers
 // start immediately; a missing IPv6 route must not delay a usable IPv4 address.
 func (r *PublicIPResolver) Run(ctx context.Context) {
 	var workers sync.WaitGroup

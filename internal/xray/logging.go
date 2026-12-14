@@ -22,6 +22,9 @@ type coreWriter struct {
 }
 
 func (w coreWriter) Handle(message commonlog.Message) {
+	if w.writer.DropIfFull(w.important) {
+		return
+	}
 	data := []byte(time.Now().UTC().Format(time.RFC3339Nano) + " [Xray] " + message.String() + "\n")
 	if w.important {
 		_, _ = w.writer.WriteImportant(data)

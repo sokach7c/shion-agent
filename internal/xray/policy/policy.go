@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,34 +19,37 @@ import (
 )
 
 type Policy struct {
-	IPLimit           int64        `json:"ip_limit,string"`
-	IPFilter          SourceFilter `json:"ip_filter"`
-	UserID            string       `json:"user_id"`
-	CredentialVersion int64        `json:"credential_version,string"`
-	UserUUID          string       `json:"user_uuid"`
-	InboundID         string       `json:"inbound_id"`
-	Tag               string       `json:"tag"`
-	Email             string       `json:"email"`
-	StartsAt          time.Time    `json:"starts_at"`
-	ExpiresAt         time.Time    `json:"expires_at"`
-	TrafficLimit      int64        `json:"traffic_limit_bytes,string"`
-	SpeedLimit        int64        `json:"speed_limit_bytes,string"`
-	ConnectionLimit   int64        `json:"connection_limit,string"`
-	Multiplier        int64        `json:"multiplier_units,string"`
-	BillingFactor     int64        `json:"billing_factor,string"`
-	Direction         string       `json:"traffic_direction"`
-	MonthlyReset      bool         `json:"monthly_reset"`
-	ResetDay          int          `json:"reset_day"`
-	ResetSequence     string       `json:"reset_sequence"`
+	BaselineUplink      int64        `json:"baseline_uplink,string"`
+	BaselineDownlink    int64        `json:"baseline_downlink,string"`
+	BaselineBilled      int64        `json:"baseline_billed_bytes,string"`
+	BaselinePeriodStart string       `json:"baseline_period_start"`
+	BaselineNextReset   string       `json:"baseline_next_reset"`
+	IPLimit             int64        `json:"ip_limit,string"`
+	IPFilter            SourceFilter `json:"ip_filter"`
+	UserID              string       `json:"user_id"`
+	CredentialVersion   int64        `json:"credential_version,string"`
+	UserUUID            string       `json:"user_uuid"`
+	InboundID           string       `json:"inbound_id"`
+	Tag                 string       `json:"tag"`
+	Email               string       `json:"email"`
+	StartsAt            time.Time    `json:"starts_at"`
+	ExpiresAt           time.Time    `json:"expires_at"`
+	TrafficLimit        int64        `json:"traffic_limit_bytes,string"`
+	SpeedLimit          int64        `json:"speed_limit_bytes,string"`
+	ConnectionLimit     int64        `json:"connection_limit,string"`
+	Multiplier          int64        `json:"multiplier_units,string"`
+	BillingFactor       int64        `json:"billing_factor,string"`
+	Direction           string       `json:"traffic_direction"`
+	MonthlyReset        bool         `json:"monthly_reset"`
+	ResetDay            int          `json:"reset_day"`
+	ResetSequence       string       `json:"reset_sequence"`
 }
 type Usage struct {
-	archived      bool
 	UserUUID      string    `json:"user_uuid"`
 	InboundID     string    `json:"inbound_id"`
 	Uplink        int64     `json:"uplink,string"`
 	Downlink      int64     `json:"downlink,string"`
 	Billed        int64     `json:"billed_bytes,string"`
-	Remainder     int64     `json:"remainder,string"`
 	PeriodStart   time.Time `json:"period_start"`
 	NextReset     time.Time `json:"next_reset"`
 	ResetSequence string    `json:"reset_sequence"`
@@ -53,6 +58,10 @@ type Usage struct {
 }
 type account struct {
 	filter                   compiledSourceFilter
+	speedLimited             atomic.Bool
+	boundIPs                 map[string]struct{}
+	pending                  int
+	finalObserved            bool
 	observedUp, observedDown uint64
 	observationOverflow      bool
 	mu                       sync.Mutex
@@ -64,7 +73,6 @@ type account struct {
 	dirty                    bool
 }
 type PolicyManager struct {
-	staging            *Recovery
 	traffic            clientTraffic
 	durableTraffic     TrafficDays
 	sourceCategories   map[string]*sourceCategory
@@ -73,7 +81,6 @@ type PolicyManager struct {
 	observationStarted time.Time
 	lease              atomic.Pointer[time.Time]
 	keepOffline        atomic.Bool
-	restored           bool
 	mu                 sync.RWMutex
 	accounts           map[string]*account
 	lookup             map[string]*account
@@ -88,52 +95,53 @@ type PolicyManager struct {
 	stopErr            error
 	once               sync.Once
 	durableMu          sync.RWMutex
-	writeMu            sync.Mutex // serializes usage and recovery transactions
+	writeMu            sync.Mutex
+	path               string
+	writeError         atomic.Bool
 	store              *ledgerStore
 	durable            map[string]Usage
-	archive            map[string]Usage
-	generation         string
-	sequence           uint64
-	recoveryID         string
-	recoveryDigest     string
-	recoveredStopped   bool
-	persisted          atomic.Pointer[time.Time]
+	lastRevoked        string
 }
 
-// New opens the usage ledger at path. An unavailable ledger blocks managed traffic.
 func New(path string) *PolicyManager {
-	m := &PolicyManager{accounts: map[string]*account{}, lookup: map[string]*account{}, guarded: map[string]bool{}, passthrough: map[*Session]bool{}, stop: make(chan struct{}), done: make(chan struct{}), durable: map[string]Usage{}}
+	m := &PolicyManager{path: path, accounts: map[string]*account{}, lookup: map[string]*account{}, guarded: map[string]bool{}, passthrough: map[*Session]bool{}, stop: make(chan struct{}), done: make(chan struct{}), durable: map[string]Usage{}, durableTraffic: TrafficDays{}}
+	m.keepOffline.Store(true)
 	m.traffic.days = TrafficDays{}
 	m.initObservations()
-	store, b, restored, err := openLedger(path)
-	if err != nil {
-		m.fault.Store(true)
-		slog.Error("Usage database unavailable; managed traffic blocked", "event", "billing.load", "storage", "sqlite", "cause", logging.Cause(err), "action_required", "restore_and_verify_original_ledger")
-	} else {
-		m.store, m.restored = store, restored
-		m.durableTraffic = b.Traffic
-		maps.Copy(m.traffic.days, b.Traffic)
-		m.durable, m.generation, m.sequence = b.Records, b.Generation, b.Sequence
-		m.recoveryID, m.recoveryDigest, m.recoveredStopped = b.RecoveryID, b.RecoveryDigest, b.RecoveredStopped
-		for k, u := range b.Records {
-			m.accounts[k] = &account{usage: u, bucket: rate.NewLimiter(rate.Inf, 65536), sessions: map[*Session]bool{}}
-		}
-		slog.Info("Usage ledger ready", "event", "billing.load", "storage", "sqlite", "restored", restored, "sequence", strconv.FormatUint(m.sequence, 10), "records", len(m.durable))
+	m.fault.Store(true)
+	if err := m.loadLedger(); err != nil {
+		slog.Error("Usage database unavailable, will retry", "event", "billing.load", "cause", logging.Cause(err))
 	}
-	m.markPersisted()
-	m.traffic.sample(time.Now()) // interface baseline; counting starts with an authorization
+	m.traffic.sample(time.Now())
 	go m.runWriter()
 	return m
 }
 
-// RequireLedger blocks managed traffic when a cached authorization exists but the
-// ledger was freshly created. The condition is re-evaluated on every start: a
-// faulted ledger never commits, so it stays unrestored until recovery.
-func (m *PolicyManager) RequireLedger() {
-	if !m.restored {
-		slog.Error("Usage ledger missing for cached authorization", "event", "billing.recovery", "action_required", "restore_and_verify_original_ledger")
-		m.fault.Store(true)
+// Only the writer retries an unsuccessful startup. Publish the store after loading all counters.
+func (m *PolicyManager) loadLedger() error {
+	store, b, err := openLedger(m.path)
+	if err != nil {
+		return err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.durableMu.Lock()
+	defer m.durableMu.Unlock()
+	m.store = store
+	m.durableTraffic = b.Traffic
+	m.traffic.mu.Lock()
+	maps.Copy(m.traffic.days, b.Traffic)
+	m.traffic.publishLocked(time.Now())
+	m.traffic.mu.Unlock()
+	m.durable = b.Records
+	for k, u := range b.Records {
+		if u.State != "revoked" {
+			m.accounts[k] = newAccount(u)
+		}
+	}
+	m.fault.Store(false)
+	slog.Info("Usage ledger ready", "event", "billing.load", "storage", "sqlite", "records", len(m.durable))
+	return nil
 }
 
 type Session struct {
@@ -184,6 +192,16 @@ func ValidatePolicies(policies []Policy) error {
 		if _, err := strconv.ParseUint(p.ResetSequence, 10, 63); err != nil {
 			return fmt.Errorf("invalid reset")
 		}
+		if p.BaselineUplink < 0 || p.BaselineDownlink < 0 || p.BaselineBilled < 0 {
+			return fmt.Errorf("invalid usage baseline")
+		}
+		for _, stamp := range []string{p.BaselinePeriodStart, p.BaselineNextReset} {
+			if stamp != "" {
+				if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil {
+					return fmt.Errorf("invalid baseline timestamp")
+				}
+			}
+		}
 		if p.IPLimit < 0 || p.IPLimit > 1000000 {
 			return fmt.Errorf("invalid source IP policy")
 		}
@@ -211,7 +229,6 @@ func (a *account) advance(now time.Time) {
 		a.usage.Uplink = 0
 		a.usage.Downlink = 0
 		a.usage.Billed = 0
-		a.usage.Remainder = 0
 		boundary := a.usage.NextReset
 		next := nextMonthly(now, a.policy.ResetDay)
 		prior := time.Date(next.Year(), next.Month(), 0, 0, 0, 0, 0, time.UTC)
@@ -224,6 +241,49 @@ func (a *account) advance(now time.Time) {
 		a.dirty = true
 	}
 }
+
+// Timestamps were validated before applying any policy. The controller stores UTC milliseconds.
+func (a *account) alignBaseline(now time.Time) {
+	p, u := a.policy, &a.usage
+	start, _ := time.Parse(time.RFC3339Nano, p.BaselinePeriodStart)
+	next, _ := time.Parse(time.RFC3339Nano, p.BaselineNextReset)
+	if u.ResetSequence != p.ResetSequence {
+		u.Uplink, u.Downlink, u.Billed = 0, 0, 0
+		u.PeriodStart, u.NextReset, u.ResetSequence = start.UTC(), next.UTC(), p.ResetSequence
+	}
+	// A missing database can acquire a provisional start from the cached grant.
+	// Only an actual monthly rollover takes precedence over the controller's start.
+	if p.MonthlyReset && !u.NextReset.IsZero() && !u.NextReset.After(now) {
+		a.advance(now)
+	}
+	rolled := p.MonthlyReset && u.PeriodStart.After(start) && !next.IsZero() && !u.PeriodStart.Before(next) &&
+		(u.PeriodStart.Equal(next) || u.PeriodStart.Equal(nextMonthly(u.PeriodStart.Add(-time.Millisecond), p.ResetDay)))
+	if !rolled {
+		u.Uplink = max(u.Uplink, p.BaselineUplink)
+		u.Downlink = max(u.Downlink, p.BaselineDownlink)
+		u.Billed = max(u.Billed, p.BaselineBilled)
+		if !start.IsZero() {
+			u.PeriodStart = start.UTC()
+			if !next.IsZero() {
+				u.NextReset = next.UTC()
+			}
+		}
+	}
+	if u.PeriodStart.IsZero() {
+		u.PeriodStart = now.Truncate(time.Millisecond)
+	}
+	if p.MonthlyReset {
+		a.advance(now)
+		base := now
+		if u.PeriodStart.After(base) {
+			base = u.PeriodStart
+		}
+		u.NextReset = nextMonthly(base, p.ResetDay)
+	} else {
+		u.NextReset = time.Time{}
+	}
+}
+
 func (a *account) state(now time.Time) string {
 	if !a.active {
 		return "revoked"
@@ -242,7 +302,6 @@ func (a *account) state(now time.Time) string {
 func (a *account) revoke() {
 	for s := range a.sessions {
 		s.cancel()
-		go s.Close()
 	}
 }
 func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGuard) error {
@@ -255,22 +314,43 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 	if m.fault.Load() {
 		return fmt.Errorf("ledger unavailable")
 	}
+	// Categories are immutable after publication except for matcher retries under m.mu.
+	m.mu.RLock()
+	previous := m.sourceCategories
+	accounts := make(map[string]*account, len(policies))
+	for _, p := range policies {
+		k := key(p.UserUUID, p.InboundID)
+		accounts[k] = m.accounts[k]
+	}
+	m.mu.RUnlock()
+	categories := map[string]*sourceCategory{}
+	guarded, routes := map[string]bool{}, map[string]bool{}
+	inboundFilters := map[string]compiledSourceFilter{}
+	for _, guard := range guards {
+		guarded[guard.Tag] = true
+		routes[guard.Tag] = guard.Route
+		inboundFilters[guard.Tag] = compileSourceFilter(guard.IPFilter, categories, previous)
+	}
+	filters := make([]compiledSourceFilter, len(policies))
+	for i, p := range policies {
+		filters[i] = compileSourceFilter(p.IPFilter, categories, previous)
+		k := key(p.UserUUID, p.InboundID)
+		if accounts[k] != nil {
+			continue
+		}
+		m.durableMu.RLock()
+		u, found := m.durable[k]
+		m.durableMu.RUnlock()
+		if !found {
+			u = Usage{UserUUID: p.UserUUID, InboundID: p.InboundID}
+		}
+		accounts[k] = newAccount(u)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.revision++
-	categories := map[string]*sourceCategory{}
 	lookup := map[string]*account{}
-	active := map[*account]bool{}
-	m.guarded = map[string]bool{}
-	m.routes = map[string]bool{}
-	m.inboundFilters = map[string]compiledSourceFilter{}
-	for _, guard := range guards {
-		m.guarded[guard.Tag] = true
-		m.routes[guard.Tag] = guard.Route
-		if guard.IPFilter.Mode == "allow" || guard.IPFilter.Mode == "deny" {
-			m.inboundFilters[guard.Tag] = m.compileSourceFilter(guard.IPFilter, categories)
-		}
-	}
+	m.guarded, m.routes, m.inboundFilters = guarded, routes, inboundFilters
 	m.passthroughMu.Lock()
 	for s := range m.passthrough {
 		revoked := m.guarded[s.tag]
@@ -279,15 +359,15 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 		}
 		if revoked || m.inboundFilters[s.tag].check(s.source) != nil {
 			s.cancel()
-			go s.Close()
 		}
 	}
 	m.passthroughMu.Unlock()
-	for _, p := range policies {
+	now := time.Now().UTC()
+	for i, p := range policies {
 		k := key(p.UserUUID, p.InboundID)
 		a := m.accounts[k]
 		if a == nil {
-			a = &account{bucket: rate.NewLimiter(rate.Inf, 65536), sessions: map[*Session]bool{}, usage: Usage{UserUUID: p.UserUUID, InboundID: p.InboundID, PeriodStart: time.Now().UTC(), ResetSequence: "0"}}
+			a = accounts[k]
 			m.accounts[k] = a
 		}
 		a.mu.Lock()
@@ -295,8 +375,11 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 			a.revoke()
 		}
 		before := a.usage
-		now := time.Now().UTC()
-		a.filter = m.compileSourceFilter(p.IPFilter, categories)
+		a.filter = filters[i]
+		if a.policy.UserID != p.UserID || p.IPLimit == 0 {
+			a.boundIPs = nil
+		}
+		a.finalObserved = false
 		a.policy = p
 		a.active = true
 		limit := rate.Inf
@@ -304,32 +387,15 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 			limit = rate.Limit(p.SpeedLimit)
 		}
 		a.bucket.SetLimit(limit)
-		oldReset, _ := strconv.ParseUint(a.usage.ResetSequence, 10, 63)
-		newReset, _ := strconv.ParseUint(p.ResetSequence, 10, 63)
-		if newReset > oldReset {
-			a.usage.Uplink = 0
-			a.usage.Downlink = 0
-			a.usage.Billed = 0
-			a.usage.Remainder = 0
-			a.usage.PeriodStart = now
-			a.usage.ResetSequence = p.ResetSequence
-		}
-		if p.MonthlyReset {
-			if newReset <= oldReset {
-				a.advance(now)
-			}
-			a.usage.NextReset = nextMonthly(now, p.ResetDay)
-		} else {
-			a.usage.NextReset = time.Time{}
-		}
+		a.speedLimited.Store(p.SpeedLimit > 0)
+		a.alignBaseline(now)
 		if a.state(now) != "active" {
 			a.revoke()
 		} else {
 			var kept int64
 			for s := range a.sessions {
-				if m.inboundFilters[s.tag].check(s.source) != nil || p.ConnectionLimit > 0 && kept >= p.ConnectionLimit {
+				if m.inboundFilters[s.tag].check(s.source) != nil || a.filter.check(s.source) != nil || p.ConnectionLimit > 0 && kept >= p.ConnectionLimit {
 					s.cancel()
-					go s.Close()
 				} else {
 					kept++
 				}
@@ -338,12 +404,12 @@ func (m *PolicyManager) ApplyAuthorization(policies []Policy, guards []InboundGu
 		a.dirty = a.dirty || before != a.usage || a.usage.State != a.state(now)
 		a.mu.Unlock()
 		lookup[identity(p.Tag, p.Email)] = a
-		active[a] = true
 	}
-	for _, a := range m.accounts {
-		if !active[a] && a.active {
+	for k, a := range m.accounts {
+		if accounts[k] == nil && a.active {
 			a.mu.Lock()
 			a.active = false
+			a.boundIPs = nil
 			a.filter = compiledSourceFilter{}
 			a.dirty = true
 			a.revoke()
@@ -391,26 +457,18 @@ func (m *PolicyManager) CloseAll() {
 	m.mu.RUnlock()
 	for _, s := range sessions {
 		s.cancel()
-		go s.Close()
 	}
 }
-func (m *PolicyManager) markPersisted() { now := time.Now(); m.persisted.Store(&now) }
-func (m *PolicyManager) Healthy() bool {
-	last := m.persisted.Load()
-	return !m.fault.Load() && last != nil && time.Since(*last) < 15*time.Second
+func newAccount(u Usage) *account {
+	return &account{usage: u, bucket: rate.NewLimiter(rate.Inf, 65536), sessions: map[*Session]bool{}}
 }
 
-// HealthReason exposes only the storage gate, never account identities or usage.
+// Only initialization failures block managed traffic. The writer retries dirty batches.
+func (m *PolicyManager) Healthy() bool { return !m.fault.Load() }
+
 func (m *PolicyManager) HealthReason() string {
 	if m.fault.Load() {
 		return "storage_fault"
-	}
-	last := m.persisted.Load()
-	if last == nil {
-		return "no_persisted_batch"
-	}
-	if time.Since(*last) >= 15*time.Second {
-		return "persistence_overdue"
 	}
 	return "healthy"
 }
@@ -442,72 +500,82 @@ func (m *PolicyManager) Open(ctx context.Context, tag, email, source string, clo
 		a.mu.Lock()
 		p := a.policy
 		err := a.filter.check(source)
-		a.mu.Unlock()
-		m.mu.RUnlock()
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		var commit func() error
-		if p.IPLimit > 0 {
-			tx, err := m.store.db.BeginTx(ctx, nil)
-			if err != nil {
-				cancel()
-				return nil, err
+		var address string
+		if err == nil && p.IPLimit > 0 {
+			addr, parseErr := netip.ParseAddr(source)
+			if parseErr != nil {
+				err = fmt.Errorf("source IP unavailable")
+			} else {
+				address = addr.Unmap().String()
 			}
-			defer tx.Rollback()
-			if err := admitSource(ctx, tx, p, source); err != nil {
-				cancel()
-				return nil, err
-			}
-			commit = tx.Commit
 		}
-		m.mu.RLock()
-		a.mu.Lock()
-		a.advance(time.Now().UTC())
-		if ctx.Err() != nil || revision != m.revision || m.LeaseExpired() || !m.allowClientTraffic() || !m.Healthy() || a.state(time.Now().UTC()) != "active" || a.policy.ConnectionLimit > 0 && int64(len(a.sessions)) >= a.policy.ConnectionLimit {
-			err = fmt.Errorf("policy rejected connection")
-		} else if commit != nil {
-			err = commit()
+		if err == nil {
+			err = s.checkAdmission(revision)
 		}
-		if err != nil {
+		_, bound := a.boundIPs[address]
+		if err == nil && address != "" && !bound {
+			// Reserve a connection slot, but never hold memory locks across SQLite I/O.
+			a.pending++
 			a.mu.Unlock()
 			m.mu.RUnlock()
+			err = s.bindSource(p, address, revision)
+			m.mu.RLock()
+			a.mu.Lock()
+			a.pending--
+			if err == nil {
+				err = s.checkAdmission(revision)
+			}
+		}
+		if err == nil {
+			a.sessions[s] = true
+			a.dirty = true
+		}
+		a.mu.Unlock()
+		m.mu.RUnlock()
+		if err != nil {
 			cancel()
 			return nil, err
 		}
-		a.sessions[s] = true
-		a.dirty = true
-		a.mu.Unlock()
-		m.mu.RUnlock()
 	}
-	context.AfterFunc(child, s.Close)
+	context.AfterFunc(child, s.Abort)
 	return s, nil
 }
 
-func (s *Session) Close() {
-	s.once.Do(func() {
-		s.cancel()
-		if s.account != nil {
-			s.account.mu.Lock()
-			delete(s.account.sessions, s)
-			s.account.dirty = true
-			s.account.mu.Unlock()
-		} else {
-			s.manager.passthroughMu.Lock()
-			delete(s.manager.passthrough, s)
-			s.manager.passthroughMu.Unlock()
-		}
-		s.close()
-	})
+// Caller holds the manager read lock and the account lock.
+func (s *Session) checkAdmission(revision uint64) error {
+	m, a := s.manager, s.account
+	now := time.Now().UTC()
+	a.advance(now)
+	if s.ctx.Err() != nil || revision != m.revision || m.LeaseExpired() || !m.allowClientTraffic() || !m.Healthy() || a.state(now) != "active" || a.policy.ConnectionLimit > 0 && int64(len(a.sessions)+a.pending) >= a.policy.ConnectionLimit {
+		return fmt.Errorf("policy rejected connection")
+	}
+	return nil
+}
+
+func (s *Session) Finish() { s.once.Do(s.detach) }
+func (s *Session) Abort() {
+	s.once.Do(func() { s.detach(); s.close() })
+}
+
+func (s *Session) detach() {
+	s.cancel()
+	if s.account != nil {
+		s.account.mu.Lock()
+		delete(s.account.sessions, s)
+		s.account.dirty = true
+		s.account.mu.Unlock()
+	} else {
+		s.manager.passthroughMu.Lock()
+		delete(s.manager.passthrough, s)
+		s.manager.passthroughMu.Unlock()
+	}
 }
 func (s *Session) Charge(size int, uplink bool) error {
-	if s.manager.LeaseExpired() || !s.manager.allowClientTraffic() {
-		s.cancel()
-		go s.Close()
-		return fmt.Errorf("authorization offline")
-	}
 	if s.account == nil {
+		if s.manager.LeaseExpired() || !s.manager.allowClientTraffic() {
+			s.Abort()
+			return fmt.Errorf("authorization offline")
+		}
 		if s.email == RouteIdentity && !s.manager.Healthy() {
 			return fmt.Errorf("ledger not healthy")
 		}
@@ -519,31 +587,43 @@ func (s *Session) Charge(size int, uplink bool) error {
 	a := s.account
 	for left := size; left > 0; {
 		n := min(left, 65536)
-		if err := a.bucket.WaitN(s.ctx, n); err != nil {
-			return err
+		if a.speedLimited.Load() {
+			if err := a.bucket.WaitN(s.ctx, n); err != nil {
+				return err
+			}
 		}
 		a.mu.Lock()
 		now := time.Now().UTC()
 		a.advance(now)
 		if s.manager.LeaseExpired() || !s.manager.allowClientTraffic() || !s.manager.Healthy() || s.ctx.Err() != nil || a.state(now) != "active" {
 			a.mu.Unlock()
+			s.Abort()
 			return fmt.Errorf("policy inactive")
+		}
+		if (uplink && a.usage.Uplink > math.MaxInt64-int64(n)) || (!uplink && a.usage.Downlink > math.MaxInt64-int64(n)) {
+			a.mu.Unlock()
+			return fmt.Errorf("usage overflow")
 		}
 		bill := a.policy.Direction == "total" || uplink && a.policy.Direction == "upload" || !uplink && a.policy.Direction == "download"
 		if bill {
-			units := int64(n)*a.policy.Multiplier*a.policy.BillingFactor + a.usage.Remainder
-			if a.usage.Billed > int64(^uint64(0)>>1)-units/10000 {
+			// Difference of cumulative integer charges. Reduce before multiplying to avoid overflow
+			// and keep a rate change from repricing previously billed traffic.
+			raw := a.usage.Uplink % 10000
+			if a.policy.Direction == "download" {
+				raw = a.usage.Downlink % 10000
+			}
+			if a.policy.Direction == "total" {
+				raw += a.usage.Downlink % 10000
+			}
+			factor := a.policy.Multiplier * a.policy.BillingFactor
+			charge := (raw+int64(n))*factor/10000 - raw*factor/10000
+			if a.usage.Billed > math.MaxInt64-charge {
 				a.mu.Unlock()
 				return fmt.Errorf("usage overflow")
 			}
-			a.usage.Billed += units / 10000
-			a.usage.Remainder = units % 10000
+			a.usage.Billed += charge
 		}
 		if uplink {
-			if a.usage.Uplink > int64(^uint64(0)>>1)-int64(n) {
-				a.mu.Unlock()
-				return fmt.Errorf("usage overflow")
-			}
 			a.usage.Uplink += int64(n)
 			if a.observedUp > ^uint64(0)-uint64(n) {
 				a.observationOverflow = true
@@ -551,10 +631,6 @@ func (s *Session) Charge(size int, uplink bool) error {
 				a.observedUp += uint64(n)
 			}
 		} else {
-			if a.usage.Downlink > int64(^uint64(0)>>1)-int64(n) {
-				a.mu.Unlock()
-				return fmt.Errorf("usage overflow")
-			}
 			a.usage.Downlink += int64(n)
 			if a.observedDown > ^uint64(0)-uint64(n) {
 				a.observationOverflow = true

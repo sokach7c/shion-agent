@@ -96,10 +96,10 @@ func (s *Service) Execute(ctx context.Context, raw json.RawMessage) (json.RawMes
 }
 
 func (s *Service) execute(ctx context.Context, op operation) (json.RawMessage, error) {
-	if !op.concurrent {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !op.concurrent && !op.receipt && op.action != "status" {
 		if s.execSem != nil {
 			select {
 			case s.execSem <- struct{}{}:
@@ -137,7 +137,7 @@ func (s *Service) warpStatus() (map[string]any, error) {
 func (s *Service) warpOperation(ctx context.Context, q warpRequest) (map[string]any, error) {
 	var err error
 	switch q.Action {
-	case "status", "receipt":
+	case "status":
 		return s.warpStatus()
 	case "register":
 		_, err = s.Warp.EnsureRegistered(ctx)

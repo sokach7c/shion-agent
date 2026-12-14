@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ type warpTransport func(*http.Request) (*http.Response, error)
 
 func (fn warpTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
 
-func TestWARPOperationsAndLiveReceipts(t *testing.T) {
+func TestWARPOperationsAndLiveStatus(t *testing.T) {
 	dir := t.TempDir()
 	// Old installations may still contain these files; they must not fence work.
 	if err := writeJSON(filepath.Join(dir, "warp-pending.json"), map[string]any{"id": "1"}); err != nil {
@@ -36,7 +37,7 @@ func TestWARPOperationsAndLiveReceipts(t *testing.T) {
 	if err := writeJSON(filepath.Join(dir, "warp-operations", "1.json"), map[string]any{"digest": "cancelled-before-execution"}); err != nil {
 		t.Fatal(err)
 	}
-	s := New(dir, Deps{})
+	s := New(dir, Deps{Root: t.Context(), Gate: &maintenance.Gate{}})
 	license := "free"
 	counts := map[string]int{}
 	client := &http.Client{Transport: warpTransport(func(r *http.Request) (*http.Response, error) {
@@ -60,7 +61,7 @@ func TestWARPOperationsAndLiveReceipts(t *testing.T) {
 		t.Helper()
 		payload, _ := json.Marshal(warpRequest{ID: "1", Action: action, License: "paid"})
 		raw, _ := json.Marshal(request{Kind: "warp", Payload: payload})
-		result, err := s.Execute(context.Background(), raw)
+		result, err := s.Dispatch(t.Context(), raw)
 		if err != nil {
 			t.Fatalf("%s: %v", action, err)
 		}
@@ -70,7 +71,7 @@ func TestWARPOperationsAndLiveReceipts(t *testing.T) {
 		}
 		return value
 	}
-	if got := call("receipt"); got["status"] != "unregistered" {
+	if got := call("status"); got["status"] != "unregistered" {
 		t.Fatal(got)
 	}
 	for range 2 {
@@ -85,25 +86,8 @@ func TestWARPOperationsAndLiveReceipts(t *testing.T) {
 		call("refresh")
 		call("license")
 	}
-	// Reconcile must observe current state even if a completed job cached an older result.
-	s.jobs["warp:1"] = &job{result: json.RawMessage(`{"status":"unregistered"}`)}
-	raw := json.RawMessage(`{"kind":"warp","payload":{"id":"1","action":"receipt"}}`)
-	result, err := s.Dispatch(context.Background(), raw)
-	if err != nil || !strings.Contains(string(result), `"license_active":true`) {
-		t.Fatalf("stale receipt %s %v", result, err)
-	}
-	// In-flight and failed/unknown jobs must still surface via receipt without blocking or false success.
-	s.jobs["warp:2"] = &job{}
-	rawRunning := json.RawMessage(`{"kind":"warp","payload":{"id":"2","action":"receipt"}}`)
-	if result, err := s.Dispatch(context.Background(), rawRunning); err != nil || !strings.Contains(string(result), `"status":"running"`) {
-		t.Fatalf("running receipt %s %v", result, err)
-	}
-	s.jobs["warp:2"].result = json.RawMessage(`{"status":"failed","error_code":"warp_license_failed"}`)
-	if result, err := s.Dispatch(context.Background(), rawRunning); err != nil || !strings.Contains(string(result), `"status":"failed"`) {
-		t.Fatalf("failed receipt %s %v", result, err)
-	}
-	if _, exists := s.jobs["warp:2"]; exists {
-		t.Fatal("consumed failure job was not removed")
+	if got := call("status"); got["license_active"] != true || len(s.jobs) != 0 {
+		t.Fatal(got, s.jobs)
 	}
 	for range 2 {
 		if got := call("unregister"); got["status"] != "unregistered" {
@@ -113,7 +97,7 @@ func TestWARPOperationsAndLiveReceipts(t *testing.T) {
 	if counts["DELETE"] != 1 {
 		t.Fatal("uninstall repeated", counts)
 	}
-	if got := call("receipt"); got["status"] != "unregistered" {
+	if got := call("status"); got["status"] != "unregistered" {
 		t.Fatal(got)
 	}
 	pending, err := os.ReadFile(filepath.Join(dir, "warp-pending.json"))
@@ -142,11 +126,10 @@ func TestFakeSiteDispatchReadsAppliedOperationAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer service.FakeSite.Close()
-	service.jobs["fake_site:6:42"] = &job{result: json.RawMessage(`{"status":"confirmed","operation_id":"6"}`)}
-	raw := json.RawMessage(`{"kind":"fake_site","payload":{"action":"receipt","instance_id":"42","id":"6"}}`)
+	raw := json.RawMessage(`{"kind":"fake_site","payload":{"action":"status","instance_id":"42"}}`)
 	result, err := service.Dispatch(context.Background(), raw)
-	if err != nil || !strings.Contains(string(result), `"operation_id":"7"`) || !strings.Contains(string(result), `"status":"unknown"`) {
-		t.Fatalf("stale receipt %s %v", result, err)
+	if err != nil || !strings.Contains(string(result), `"operation_id":"7"`) || !strings.Contains(string(result), `"status":"confirmed"`) {
+		t.Fatalf("unexpected status %s %v", result, err)
 	}
 }
 
@@ -174,8 +157,7 @@ func TestFakeSiteWatermarkAndRetryableDownloadSurviveRestart(t *testing.T) {
 		}
 	}
 	request.ID, request.Action, request.Address, request.Port, request.Digest, request.Size = "11", "deploy", "127.0.0.1", 1234, strings.Repeat("0", 64), 1
-	for _, action := range []string{"deploy", "receipt"} {
-		request.Action = action
+	for range 2 {
 		if result, err := service.FakeSite.operation(t.Context(), request); err != nil || result["status"] != "failed" || result["error_code"] != "website_download_failed" {
 			t.Fatal(result, err)
 		}
@@ -187,20 +169,20 @@ func TestFakeSiteWatermarkAndRetryableDownloadSurviveRestart(t *testing.T) {
 	}
 }
 
-func TestFakeSiteReceiptDoesNotFenceLaterOperations(t *testing.T) {
+func TestFakeSiteStatusDoesNotFenceLaterOperations(t *testing.T) {
 	dir := t.TempDir()
 	s := New(dir, Deps{})
 	if err := s.OpenFakeSite("http://controller"); err != nil {
 		t.Fatal(err)
 	}
 	defer s.FakeSite.Close()
-	q := fakeRequest{InstanceID: "42", ID: "1", Action: "receipt"}
+	q := fakeRequest{InstanceID: "42", ID: "1", Action: "status"}
 	result, err := s.FakeSite.operation(context.Background(), q)
-	if err != nil || result["status"] != "unknown" {
+	if err != nil || result["removed"] != true {
 		t.Fatal(result, err)
 	}
 	if len(s.FakeSite.sites) != 0 {
-		t.Fatal("receipt created a tombstone instance")
+		t.Fatal("status created a tombstone instance")
 	}
 	f := s.FakeSite.newSite("42")
 	f.root = filepath.Join(dir, "site")
@@ -219,9 +201,9 @@ func TestFakeSiteReceiptDoesNotFenceLaterOperations(t *testing.T) {
 	if result["operation_id"] != "1" || result["enabled"] != false || result["running"] != false {
 		t.Fatal(result)
 	}
-	q.Action, q.ID = "receipt", "2"
+	q.Action, q.ID = "status", "2"
 	result, err = s.FakeSite.operation(context.Background(), q)
-	if err != nil || result["status"] != "unknown" || result["operation_id"] != "1" {
+	if err != nil || result["status"] != "confirmed" || result["operation_id"] != "1" {
 		t.Fatal(result, err)
 	}
 	q.Action = "remove"
@@ -229,7 +211,7 @@ func TestFakeSiteReceiptDoesNotFenceLaterOperations(t *testing.T) {
 	if err != nil || result["removed"] != true {
 		t.Fatal(result, err)
 	}
-	q.Action = "receipt"
+	q.Action = "status"
 	result, err = s.FakeSite.operation(context.Background(), q)
 	if err != nil || result["removed"] != true || result["status"] != "confirmed" {
 		t.Fatal(result, err)
@@ -285,9 +267,16 @@ func TestFakeSiteStatusIsNonBlockingDuringDeployDownload(t *testing.T) {
 		`{"kind":"fake_site","payload":{"id":"10","instance_id":"42","action":"deploy","address":"127.0.0.1","port":%d,"url":%q,"digest":%q,"size":%d,"access":{"address":"127.0.0.1","port":%d,"https":false}}}`,
 		port, server.URL+"/site.zip", digest, len(payloadBytes), port,
 	))
-	if out, err := s.Dispatch(context.Background(), deployReq); err != nil || !strings.Contains(string(out), `"running"`) {
-		t.Fatalf("deploy dispatch failed: %s %v", out, err)
-	}
+	done := make(chan error, 1)
+	go func() {
+		out, err := s.Dispatch(rootCtx, deployReq)
+		if err == nil && (!strings.Contains(string(out), `"status":"confirmed"`) || !strings.Contains(string(out), digest)) {
+			err = fmt.Errorf("unexpected deployment result %s", out)
+		}
+		done <- err
+	}()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	select {
 	case <-downloading:
 	case <-time.After(3 * time.Second):
@@ -307,18 +296,16 @@ func TestFakeSiteStatusIsNonBlockingDuringDeployDownload(t *testing.T) {
 		t.Fatalf("unexpected status during download: %s %v", out, err)
 	}
 
-	close(release)
-	receiptReq := json.RawMessage(`{"kind":"fake_site","payload":{"id":"10","instance_id":"42","action":"receipt"}}`)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		out, err = s.Dispatch(context.Background(), receiptReq)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(out), `"status":"confirmed"`) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	if _, err := s.Dispatch(statusCtx, deployReq); err != maintenance.ErrBusy {
+		t.Fatalf("concurrent deploy accepted: %v", err)
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	out, err = s.Dispatch(t.Context(), statusReq)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if !strings.Contains(string(out), `"running":true`) || !strings.Contains(string(out), digest) {
 		t.Fatalf("deploy did not confirm: %s", out)
@@ -372,5 +359,42 @@ func TestFakeSiteConfigureRecoversEnabledStoppedListener(t *testing.T) {
 	}
 	if result["status"] != "confirmed" || result["running"] != true || result["enabled"] != true {
 		t.Fatalf("expected configure to recover stopped listener, got %+v", result)
+	}
+}
+
+func TestWarpStatusBypassesBusyWriter(t *testing.T) {
+	s := New(t.TempDir(), Deps{})
+	s.execSem <- struct{}{}
+	defer func() { <-s.execSem }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	raw := json.RawMessage(`{"kind":"warp","payload":{"id":"1","action":"status"}}`)
+	out, err := s.Dispatch(ctx, raw)
+	if err != nil || !strings.Contains(string(out), `"unregistered"`) {
+		t.Fatal(string(out), err)
+	}
+}
+
+func TestOnlyCertificateJobsUseReceipts(t *testing.T) {
+	s := New(t.TempDir(), Deps{})
+	if err := s.OpenFakeSite("http://controller"); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`{"kind":"warp","payload":{"id":"1","action":"receipt"}}`,
+		`{"kind":"fake_site","payload":{"id":"1","instance_id":"42","action":"receipt"}}`,
+	} {
+		if _, err := s.Dispatch(t.Context(), json.RawMessage(raw)); err == nil {
+			t.Fatalf("unexpected receipt support: %s", raw)
+		}
+	}
+	s.jobs["1"] = &job{}
+	query := json.RawMessage(`{"kind":"certificate_receipt","payload":{"id":"1"}}`)
+	if out, err := s.Dispatch(t.Context(), query); err != nil || !strings.Contains(string(out), `"running"`) {
+		t.Fatal(string(out), err)
+	}
+	s.jobs["1"].result = json.RawMessage(`{"status":"success"}`)
+	if out, err := s.Dispatch(t.Context(), query); err != nil || !strings.Contains(string(out), `"success"`) || len(s.jobs) != 0 {
+		t.Fatal(string(out), err)
 	}
 }

@@ -58,11 +58,11 @@ func TestSourceFilterMatchesCIDRs(t *testing.T) {
 					t.Errorf("%s: allowed=%v error=%v", tc.source, allowed, err)
 				}
 				if s != nil {
-					s.Close()
+					s.Finish()
 				}
 			}
 			if s, err := m.Open(context.Background(), p.Tag, p.Email, "not-an-ip", func() {}); err == nil {
-				s.Close()
+				s.Finish()
 				t.Fatal("invalid source accepted")
 			}
 		})
@@ -77,12 +77,12 @@ func TestSourceIPLimitBindingsAndRelease(t *testing.T) {
 	if _, err := m.Open(context.Background(), p.Tag, p.Email, "192.0.2.2", func() {}); err == nil {
 		t.Fatal("concurrent session accepted")
 	}
-	first.Close()
+	first.Finish()
 	p.IPLimit = 1
 	authorize(t, m, p)
-	openSession(t, m, p).Close() // The same address does not consume another slot.
+	openSession(t, m, p).Finish() // The same address does not consume another slot.
 	if s, err := m.Open(context.Background(), p.Tag, p.Email, "192.0.2.2", func() {}); err == nil {
-		s.Close()
+		s.Finish()
 		t.Fatal("source limit ignored")
 	}
 	q := SourceRequest{UserID: p.UserID, InboundID: p.InboundID, Action: "list"}
@@ -102,14 +102,20 @@ func TestSourceIPLimitBindingsAndRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal("released slot unavailable", err)
 	}
-	s.Close()
+	s.Finish()
+	if stale, err := m.Open(t.Context(), p.Tag, p.Email, "192.0.2.1", func() {}); err == nil {
+		stale.Finish()
+		t.Fatal("released binding survived in the admission cache")
+	}
 }
 
 // addTraffic adds interface bytes to today as a sample would.
 func addTraffic(m *PolicyManager, rx, tx uint64) {
 	m.traffic.mu.Lock()
 	defer m.traffic.mu.Unlock()
-	m.traffic.addLocked(time.Now(), rx, tx)
+	now := time.Now()
+	m.traffic.addLocked(now, rx, tx)
+	m.traffic.publishLocked(now)
 }
 
 func TestClientTrafficValidationAndGuard(t *testing.T) {
@@ -138,25 +144,25 @@ func TestClientTrafficValidationAndGuard(t *testing.T) {
 	// Two-way: 50 + 31 = 81 bytes exceeds 80% of 100.
 	m.SetClientTraffic(ClientTrafficPolicy{Limit: 100, Percent: 80, ResetDay: 1, CountMode: CountTwoWay})
 	addTraffic(m, 50, 30)
-	openSession(t, m, p).Close()
+	openSession(t, m, p).Finish()
 	addTraffic(m, 0, 1)
 	if s, err := m.Open(context.Background(), p.Tag, p.Email, "192.0.2.1", func() {}); err == nil {
-		s.Close()
+		s.Finish()
 		t.Fatal("client traffic guard ignored")
 	}
 	// One-way counts only the larger direction (50), so the same usage is admitted.
 	m.SetClientTraffic(ClientTrafficPolicy{Limit: 100, Percent: 80, ResetDay: 1, CountMode: CountOneWay})
-	openSession(t, m, p).Close()
+	openSession(t, m, p).Finish()
 	// Thresholds above 100% allow usage beyond the limit itself.
 	m.SetClientTraffic(ClientTrafficPolicy{Limit: 50, Percent: 170, ResetDay: 1})
-	openSession(t, m, p).Close()
+	openSession(t, m, p).Finish()
 	m.SetClientTraffic(ClientTrafficPolicy{Limit: 50, Percent: 160, ResetDay: 1})
 	if s, err := m.Open(context.Background(), p.Tag, p.Email, "192.0.2.1", func() {}); err == nil {
-		s.Close()
+		s.Finish()
 		t.Fatal("two-way default ignored")
 	}
 	m.SetClientTraffic(ClientTrafficPolicy{Limit: 100, Percent: 0, ResetDay: 1})
-	openSession(t, m, p).Close()
+	openSession(t, m, p).Finish()
 	flushUsage(t, m)
 	var rx, tx int64
 	for _, day := range m.Report()["client_traffic_days"].(TrafficDays) {
@@ -241,7 +247,7 @@ func TestInboundSourceFilter(t *testing.T) {
 					t.Errorf("%s %s %q: allowed=%v error=%v", mode, email, source, allowed, err)
 				}
 				if s != nil {
-					s.Close()
+					s.Finish()
 				}
 			}
 		}
@@ -263,7 +269,7 @@ func TestInboundAndUserIntersectionBeforeIPLimit(t *testing.T) {
 			t.Fatalf("%s: %v", source, err)
 		}
 	}
-	openSession(t, m, p).Close() // Rejections must leave the only IP slot available.
+	openSession(t, m, p).Finish() // Rejections must leave the only IP slot available.
 }
 
 func TestInboundFilterUpdateRevokesSessions(t *testing.T) {
@@ -309,8 +315,8 @@ func TestInboundGeoIPRetryAndMatching(t *testing.T) {
 	if err := m.ApplyAuthorization(nil, []InboundGuard{guard}); err != nil {
 		t.Fatal(err)
 	}
-	if m.SourceGeoIPReady() || m.Report()["inbound_ip_filter"] != true {
-		t.Fatal("unexpected GeoIP readiness or capability")
+	if m.SourceGeoIPReady() {
+		t.Fatal("unexpected GeoIP readiness")
 	}
 	if _, err := m.Open(t.Context(), guard.Tag, RouteIdentity, "192.0.2.1", func() {}); err == nil || err.Error() != "source GeoIP unavailable" {
 		t.Fatal("missing GeoIP must block even a matching prefix", err)
@@ -333,7 +339,7 @@ func TestInboundGeoIPRetryAndMatching(t *testing.T) {
 			t.Errorf("%s: allowed=%v error=%v", source, allowed, err)
 		}
 		if s != nil {
-			s.Close()
+			s.Finish()
 		}
 	}
 }

@@ -5,27 +5,19 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/sokach7c/shion-agent/internal/xray/policy"
 )
 
 func TestOfflineActionKeepRunningPreservesLeaseAndReload(t *testing.T) {
 	root := t.TempDir()
 	statePath := filepath.Join(root, "state.json")
 	m := New(statePath)
-	gen := m.policies.Report()["generation"].(string)
-	if err := m.RecoverLedger(context.Background(), policy.Recovery{ID: "10", Generation: gen, Sequence: 2}); err != nil {
-		t.Fatalf("seed ledger baseline: %v", err)
-	}
 
 	// Invalid offline action must be rejected.
 	bad := Authorization{
 		Revision:         "1",
 		OfflineTolerance: 60,
 		OfflineAction:    "invalid",
-		LedgerGeneration: gen,
-		LedgerRecoveryID: "10",
-		Configurations:   map[string][]AuthorizedInbound{},
+		Entries:          []AuthorizedInbound{},
 	}
 	if err := m.AcceptAuthorization(context.Background(), bad); err == nil {
 		t.Fatal("expected invalid offline action error")
@@ -41,10 +33,7 @@ func TestOfflineActionKeepRunningPreservesLeaseAndReload(t *testing.T) {
 	grant := Authorization{
 		Revision:         "2",
 		OfflineTolerance: 60,
-		OfflineAction:    "keep_running",
-		LedgerGeneration: gen,
-		LedgerRecoveryID: "10",
-		Configurations:   map[string][]AuthorizedInbound{},
+		Entries:          []AuthorizedInbound{},
 	}
 	if err := m.AcceptAuthorization(context.Background(), grant); err != nil {
 		t.Fatalf("accept keep_running authorization: %v", err)

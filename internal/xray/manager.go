@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"sync"
 	"time"
@@ -27,12 +26,15 @@ import (
 const MaxConfigBytes = 2 * 1024 * 1024
 
 type Publication struct {
-	geoConfig string
-	geoKinds  geodata.Requirements
-	geoReady  bool
-	geoError  error
-	Revision  string `json:"revision"`
-	Hash      string `json:"config_hash"`
+	canonical           []byte
+	failedAuthorization string
+	buildError          error
+	geoConfig           string
+	geoKinds            geodata.Requirements
+	geoReady            bool
+	geoError            error
+	Revision            string `json:"revision"`
+	Hash                string `json:"config_hash"`
 	// Config is the exact UTF-8 JSON text whose SHA-256 was computed by the controller.
 	Config        string         `json:"config"`
 	Authorization *Authorization `json:"authorization,omitempty"`
@@ -86,6 +88,7 @@ type Manager struct {
 	metricIDs            map[string]string
 	metricIDsOK          bool
 	authorizationApplied string
+	needFullGrant        bool
 	policies             *policy.PolicyManager
 	leaseUntil           time.Time
 	offline              bool
@@ -238,7 +241,6 @@ func (m *Manager) Load() (resultErr error) {
 	}()
 	data, err := os.ReadFile(m.path)
 	if errors.Is(err, os.ErrNotExist) {
-		m.state.Stopped = m.policies.RecoveredStopped()
 		return nil
 	}
 	if err != nil {
@@ -289,12 +291,34 @@ func (m *Manager) Load() (resultErr error) {
 			return fmt.Errorf("invalid publication stage")
 		}
 	}
-	m.state = s
-	if s.Authorization == nil && s.Publication == nil && m.policies.RecoveredStopped() {
-		m.state.Stopped = true
+	// Import only the cached publication's grant from a pre-entries disk snapshot.
+	// The next save writes the single list and the first sync requests a full grant.
+	if s.Authorization != nil && s.Authorization.Entries == nil && s.Publication != nil {
+		var legacy struct {
+			Authorization struct {
+				Views map[string]json.RawMessage `json:"configurations"`
+			} `json:"authorization"`
+		}
+		if err := json.Unmarshal(data, &legacy); err != nil {
+			return err
+		}
+		if raw := legacy.Authorization.Views[s.Publication.Revision]; raw != nil {
+			if err := json.Unmarshal(raw, &s.Authorization.Entries); err != nil {
+				return err
+			}
+		}
 	}
 	if s.Authorization != nil {
-		m.policies.RequireLedger()
+		var lease leaseSnapshot
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(m.path), "lease.json"))
+		if err == nil && json.Unmarshal(data, &lease) == nil && lease.Revision == s.Authorization.Revision && !lease.AuthorizedAt.Before(s.AuthorizedAt) {
+			s.AuthorizedAt = lease.AuthorizedAt
+			s.OfflineProtected = lease.OfflineProtected
+		}
+	}
+	m.state = s
+	if s.Authorization != nil {
+		m.needFullGrant = true
 		if p := s.Authorization.ClientTraffic; p != nil {
 			if err := p.Validate(); err != nil {
 				return err
@@ -302,9 +326,8 @@ func (m *Manager) Load() (resultErr error) {
 			m.policies.SetClientTraffic(*p)
 		}
 		remaining := time.Until(s.AuthorizedAt.Add(time.Duration(s.Authorization.OfflineTolerance) * time.Second))
-		keepOffline := s.Authorization.OfflineAction == "keep_running"
-		bound := s.Authorization.LedgerGeneration == "" || m.policies.MatchesLedger(s.Authorization.LedgerGeneration, s.Authorization.LedgerRecoveryID)
-		if bound && !s.OfflineProtected && (keepOffline || (remaining > 0 && remaining <= time.Duration(s.Authorization.OfflineTolerance)*time.Second)) {
+		keepOffline := s.Authorization.OfflineAction != "stop"
+		if keepOffline || (!s.OfflineProtected && remaining > 0 && remaining <= time.Duration(s.Authorization.OfflineTolerance)*time.Second) {
 			if remaining > 0 && remaining <= time.Duration(s.Authorization.OfflineTolerance)*time.Second {
 				m.leaseUntil = time.Now().Add(remaining)
 			} else {
@@ -317,14 +340,14 @@ func (m *Manager) Load() (resultErr error) {
 	}
 	if m.offline && s.Authorization != nil && !m.state.OfflineProtected {
 		m.state.OfflineProtected = true
-		if err := m.save(); err != nil {
+		if err := m.saveLease(); err != nil {
 			return err
 		}
 	}
 	if s.Publication == nil || s.Stopped || m.offline {
 		return nil
 	}
-	cfg, pb, err := m.buildAuthorized(s.Publication)
+	cfg, pb, err := m.prepareRuntime(s.Publication)
 	if err == nil {
 		err = m.startInstance(cfg, pb)
 	}
@@ -386,42 +409,46 @@ func (m *Manager) Apply(ctx context.Context, p Publication) (result Status, resu
 	defer func() {
 		logging.Result(ctx, "Xray publication finished", resultErr, "event", "xray.apply", "revision", p.Revision, "state", m.status().State, "method", m.method, "error_code", m.status().Error, "duration_ms", time.Since(started).Milliseconds())
 	}()
+	auth := m.state.Authorization
 	if p.Authorization != nil {
-		if _, ok := p.Authorization.entriesFor(p.Revision); !ok {
-			return m.status(), fmt.Errorf("authorization for publication unavailable")
-		}
-		if err := m.stageAuthorization(*p.Authorization); err != nil {
-			return m.status(), err
-		}
-		p.Authorization = nil
+		auth = p.Authorization
 	}
-
+	prepared, err := buildAuthorized(&p, auth)
+	if err != nil {
+		m.state.Desired = p.Revision
+		return m.failure("build", configurationErrorCode(err, "invalid_config"), err)
+	}
+	if err := ctx.Err(); err != nil {
+		return m.status(), err
+	}
 	oldState := m.state
 	m.state.Desired = p.Revision
 	m.state.Error = "application_interrupted"
-	if err := m.save(); err != nil {
-		m.state = oldState
-		m.fault = "snapshot_write_failed"
-		m.state.ErrorStage, m.state.ErrorDetail = "apply", configurationErrorDetail(err)
-		return m.status(), err
+	if p.Authorization != nil {
+		// The authorization snapshot also persists the publication fence.
+		if err = m.stageAuthorization(*p.Authorization, prepared); err != nil {
+			m.state = oldState
+			return m.status(), err
+		}
+		p.Authorization = nil
+	} else {
+		if err = m.save(); err != nil {
+			m.state = oldState
+			m.fault = "snapshot_write_failed"
+			m.state.ErrorStage, m.state.ErrorDetail = "apply", configurationErrorDetail(err)
+			return m.status(), err
+		}
+		if err = m.policies.ApplyAuthorization(prepared.policies, prepared.guards); err != nil {
+			return m.failure("build", "authorization_apply_failed", err)
+		}
 	}
-	cfg, pb, err := m.buildAuthorized(&p)
-	if err != nil {
-		return m.failure("build", configurationErrorCode(err, "invalid_config"), err)
-	}
+	cfg, pb := prepared.config, prepared.core
 	previous, previousApplied := m.runtimeConfig, m.applied
 	method := "cache_only"
 	if !m.state.Stopped && !m.offline {
-		rebuilt, applyErr := m.applyConfig(ctx, cfg, pb)
-		if applyErr != nil {
-			return m.rollback(previous, previousApplied, applyErr)
-		}
-		method = "hot_update"
-		if reflect.DeepEqual(previous, cfg) {
-			method = "noop"
-		}
-		if rebuilt || previous == nil {
-			method = "restart"
+		method, err = m.applyConfig(ctx, cfg, pb)
+		if err != nil {
+			return m.rollback(previous, previousApplied, err)
 		}
 		m.runtimeConfig = cfg
 		m.applied = p.Revision
@@ -472,7 +499,7 @@ func (m *Manager) rollback(previous *conf.Config, applied string, cause error) (
 		// Rebuild the old base using this same, latest policy revision. Never
 		// restore credentials or policy terms from a pre-revocation snapshot.
 		if previous != nil && m.state.Publication != nil {
-			cfg, _, err := m.buildAuthorized(m.state.Publication)
+			cfg, _, err := m.prepareRuntime(m.state.Publication)
 			if err != nil {
 				return err
 			}
@@ -523,7 +550,7 @@ func (m *Manager) Control(ctx context.Context, action string) (result Status, re
 		if m.offline {
 			return m.status(), fmt.Errorf("authorization lease expired")
 		}
-		cfg, pb, err := m.buildAuthorized(m.state.Publication)
+		cfg, pb, err := m.prepareRuntime(m.state.Publication)
 		if err != nil {
 			return m.failure("start", configurationErrorCode(err, "startup_failed"), err)
 		}
@@ -572,6 +599,22 @@ func (m *Manager) Close() error {
 		m.closeErr = errors.Join(err, m.policies.Stop())
 	})
 	return m.closeErr
+}
+
+type leaseSnapshot struct {
+	Revision         string    `json:"revision"`
+	AuthorizedAt     time.Time `json:"authorized_at"`
+	OfflineProtected bool      `json:"offline_protected"`
+}
+
+func (m *Manager) saveLease() error {
+	a := m.state.Authorization
+	lease := leaseSnapshot{Revision: a.Revision, AuthorizedAt: m.state.AuthorizedAt, OfflineProtected: m.state.OfflineProtected}
+	data, err := json.Marshal(lease)
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteAtomic(filepath.Join(filepath.Dir(m.path), "lease.json"), ".lease-*", data, 0600)
 }
 
 func (m *Manager) save() error {

@@ -2,9 +2,7 @@ package api
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/base64"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,7 +15,6 @@ import (
 	"github.com/sokach7c/shion-agent/internal/fsutil"
 	"github.com/sokach7c/shion-agent/internal/httpapi"
 	"github.com/sokach7c/shion-agent/internal/logging"
-	"github.com/sokach7c/shion-agent/internal/securechan"
 	"github.com/sokach7c/shion-agent/internal/strictjson"
 )
 
@@ -77,40 +74,16 @@ func (h *Handler) HandleAgentMasterURL(w http.ResponseWriter, r *http.Request) {
 		httpapi.JSON(w, 409, map[string]string{"code": "restart_pending", "error": "Configuration changed or restart pending"})
 		return
 	}
-	var nonce [32]byte
-	if _, err = rand.Read(nonce[:]); err != nil {
-		httpapi.Error(w, 500, "Challenge unavailable")
-		return
-	}
-	challenge := hex.EncodeToString(nonce[:])
-	body, _ := json.Marshal(map[string]string{"challenge": challenge, "target_digest": config.URLDigest(target)})
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target+"/api/v1/remote/master-probe", bytes.NewReader(body))
-	if err != nil {
-		httpapi.Error(w, 422, "Invalid target URL")
-		return
-	}
-	req.Header.Set("Authorization", securechan.HTTPProof(h.config.Token, "shion-master-probe-v1", []byte(challenge+":"+config.URLDigest(target))))
-	req.Header.Set("Content-Type", "application/json")
 	transport := &http.Transport{Proxy: nil}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
+	verified, err := probeMaster(r.Context(), transport, target, h.config.Token)
 	if err != nil {
 		slog.Warn("Controller migration failed", "event", "agent.migration", "migration_id", input.ID, "stage", "connect_target", "cause", logging.Cause(err))
 		httpapi.JSON(w, 409, map[string]string{"code": "target_unreachable", "error": "Target controller is unreachable"})
 		return
 	}
-	defer resp.Body.Close()
-	var proof struct {
-		Signature string `json:"signature"`
-	}
-	key, keyErr := securechan.ParsePublicKey(h.config.MasterPublicKey)
-	err = strictjson.Decode(resp.Body, 4096, &proof)
-	signature, sigErr := base64.StdEncoding.DecodeString(proof.Signature)
-	message := []byte("shion-master-migration-v1:" + challenge + ":" + config.URLDigest(target))
-	if resp.StatusCode != 200 || err != nil || keyErr != nil || sigErr != nil || !ed25519.Verify(key, message, signature) {
-		slog.Warn("Controller migration failed", "event", "agent.migration", "migration_id", input.ID, "stage", "verify_identity", "http_status", resp.StatusCode, "error_code", "controller_identity_unverified")
-		httpapi.JSON(w, 409, map[string]string{"code": "identity_mismatch", "error": "Target controller identity verification failed"})
+	if !verified {
+		httpapi.JSON(w, 409, map[string]string{"code": "identity_mismatch", "error": "Target controller rejected the migration probe"})
 		return
 	}
 	if err = config.ChangeMasterURL(h.configPath, target, input.ID, input.Expected); err != nil {
@@ -129,4 +102,28 @@ func (h *Handler) HandleAgentMasterURL(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	h.restartAgent()
+}
+
+func probeMaster(ctx context.Context, transport http.RoundTripper, target, token string) (bool, error) {
+	body, _ := json.Marshal(map[string]string{"target_digest": config.URLDigest(target)})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target+"/api/v1/remote/master-probe", bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		OK bool `json:"ok"`
+	}
+	return resp.StatusCode == http.StatusOK && strictjson.Decode(resp.Body, 4096, &result) == nil && result.OK, nil
 }

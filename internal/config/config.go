@@ -12,16 +12,13 @@ import (
 	"syscall"
 
 	"github.com/sokach7c/shion-agent/internal/fsutil"
-	"github.com/sokach7c/shion-agent/internal/securechan"
 	"gopkg.in/yaml.v3"
 )
 
 const (
-	DefaultPath        = "/etc/shion-agent/config.yml"
-	DefaultLogPath     = "/var/log/shion-agent/shion-agent.log"
-	DefaultListenPort  = "23889"
-	DefaultStateDir    = "/var/lib/shion-agent"
-	ConnectionModeAuto = "auto"
+	DefaultPath     = "/etc/shion-agent/config.yml"
+	DefaultLogPath  = "/var/log/shion-agent/shion-agent.log"
+	DefaultStateDir = "/var/lib/shion-agent"
 	// LegacyAssetDir held GEO data and fake-site content before state_dir; read only for migration.
 	LegacyAssetDir = "/etc/shion-agent"
 )
@@ -40,15 +37,11 @@ var DefaultCertificatePaths = []string{
 
 // Config is loaded from YAML only and is immutable at runtime.
 type Config struct {
-	MasterURL       string `yaml:"master_url"`
-	MigrationID     string `yaml:"master_migration_id,omitempty"`
-	Token           string `yaml:"token"`
-	ConnectionMode  string `yaml:"connection_mode"`
-	ListenPort      string `yaml:"listen_port"`
-	MasterPublicKey string `yaml:"master_public_key"`
-	LogPath         string `yaml:"log_path"`
-	LogLevel        string `yaml:"log_level"`
-	HidePortOnWS    *bool  `yaml:"hide_port_on_ws"`
+	MasterURL   string `yaml:"master_url"`
+	MigrationID string `yaml:"master_migration_id,omitempty"`
+	Token       string `yaml:"token"`
+	LogPath     string `yaml:"log_path"`
+	LogLevel    string `yaml:"log_level"`
 	// ToolsEnabled gates every controller-dispatched shell execution: tool scripts and
 	// certificate post-deployment commands. File deployment itself is unaffected.
 	ToolsEnabled *bool `yaml:"tools_enabled"`
@@ -99,18 +92,8 @@ func (c *Config) ApplyDefaults() {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
-	if c.ConnectionMode == "" {
-		c.ConnectionMode = ConnectionModeAuto
-	}
-	if c.ListenPort == "" {
-		c.ListenPort = DefaultListenPort
-	}
 	if c.LogPath == "" {
 		c.LogPath = DefaultLogPath
-	}
-	if c.HidePortOnWS == nil {
-		value := true
-		c.HidePortOnWS = &value
 	}
 	if c.ToolsEnabled == nil {
 		value := true
@@ -135,22 +118,8 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("log_level must be debug, info, warn or error")
 	}
-	switch c.ConnectionMode {
-	case "auto", "websocket", "http", "pull":
-	default:
-		return fmt.Errorf("connection_mode must be auto, websocket, http or pull")
-	}
-	port, err := strconv.Atoi(c.ListenPort)
-	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("listen_port must be between 1 and 65535")
-	}
 	if c.MasterURL != "" && !ValidMasterURL(c.MasterURL) {
-		return fmt.Errorf("invalid master_url")
-	}
-	if c.MasterPublicKey != "" {
-		if _, err := securechan.ParsePublicKey(c.MasterPublicKey); err != nil {
-			return fmt.Errorf("invalid master_public_key")
-		}
+		return fmt.Errorf("master_url must be a valid HTTPS URL")
 	}
 	if c.StateDir != "" && !cleanAbsolute(c.StateDir) {
 		return fmt.Errorf("state_dir must be a clean absolute path other than /")
@@ -165,7 +134,7 @@ func (c *Config) Validate() error {
 
 func ValidMasterURL(value string) bool {
 	u, err := url.Parse(value)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
 	if strings.ContainsAny(value, "\r\n\t ") {

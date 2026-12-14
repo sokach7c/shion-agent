@@ -146,6 +146,18 @@ func prepare(data []byte) (*conf.Config, error) {
 	return cfg, err
 }
 
+// Publications are immutable. Only cache bytes, as Xray mutates parsed configs during Build.
+func (p *Publication) canonicalBase() ([]byte, error) {
+	if p.canonical == nil {
+		raw, _, err := prepareCanonical([]byte(p.Config))
+		if err != nil {
+			return nil, err
+		}
+		p.canonical = raw
+	}
+	return p.canonical, nil
+}
+
 func prepareCanonical(data []byte) (canonical []byte, cfg *conf.Config, err error) {
 	started := time.Now()
 	stage := "parse_config"
@@ -239,7 +251,7 @@ func build(data []byte) (cfg *conf.Config, pb *core.Config, err error) {
 		}
 	}()
 	// Validate a denied overlay, never the manually authenticated base snapshot.
-	_, denied, _, _, overlayErr := overlayAuthorization(canonical, "", nil)
+	_, denied, _, _, overlayErr := overlayAuthorization(canonical, nil)
 	if overlayErr != nil {
 		return nil, nil, overlayErr
 	}

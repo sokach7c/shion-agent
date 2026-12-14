@@ -3,7 +3,6 @@ package policy
 import (
 	"context"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
 )
@@ -38,25 +37,16 @@ func openSession(t *testing.T, m *PolicyManager, p Policy) *Session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.Close)
+	t.Cleanup(s.Finish)
 	return s
 }
 func flushUsage(t *testing.T, m *PolicyManager) []Usage {
 	t.Helper()
-	if err := m.flush(false); err != nil {
+	if err := m.flush(); err != nil {
 		t.Fatal(err)
 	}
 	return m.Report()["records"].([]Usage)
 }
-func reportSequence(t *testing.T, m *PolicyManager) uint64 {
-	t.Helper()
-	sequence, err := strconv.ParseUint(m.Report()["sequence"].(string), 10, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sequence
-}
-
 func TestAuthorizationAdmission(t *testing.T) {
 	for _, state := range []string{"active", "pending", "expired", "revoked", "exhausted"} {
 		t.Run(state, func(t *testing.T) {
@@ -86,16 +76,16 @@ func TestAuthorizationAdmission(t *testing.T) {
 				default:
 					t.Fatal("existing session was not revoked")
 				}
-				s.Close()
+				s.Finish()
 			}
 			s, err := m.Open(context.Background(), p.Tag, p.Email, "192.0.2.1", func() {})
 			if state == "active" {
 				if err != nil {
 					t.Fatal("valid user rejected", err)
 				}
-				s.Close()
+				s.Finish()
 			} else if err == nil {
-				s.Close()
+				s.Finish()
 				t.Fatal("inactive user admitted")
 			}
 			rows := flushUsage(t, m)
@@ -112,17 +102,18 @@ func TestConnectionLimitAndLease(t *testing.T) {
 	authorize(t, m, p)
 	s := openSession(t, m, p)
 	if extra, err := m.Open(context.Background(), p.Tag, p.Email, "192.0.2.1", func() {}); err == nil {
-		extra.Close()
+		extra.Finish()
 		t.Fatal("connection limit ignored")
 	}
-	s.Close()
+	s.Finish()
 	next := openSession(t, m, p)
+	m.SetKeepOffline(false)
 	m.SetLease(time.Now().Add(-time.Second))
 	if err := next.Charge(1, true); err == nil {
 		t.Fatal("expired lease allowed traffic")
 	}
 	if extra, err := m.Open(context.Background(), p.Tag, p.Email, "192.0.2.1", func() {}); err == nil {
-		extra.Close()
+		extra.Finish()
 		t.Fatal("expired lease admitted session")
 	}
 }
@@ -178,16 +169,16 @@ func TestValidatePoliciesRejectsInvalidPolicies(t *testing.T) {
 	if err := m.ApplyAuthorization([]Policy{invalid}, nil); err == nil {
 		t.Fatal("invalid authorization accepted")
 	}
-	openSession(t, m, p).Close() // Rejected updates must preserve the valid authorization.
+	openSession(t, m, p).Finish() // Rejected updates must preserve the valid authorization.
 }
-func TestBillingMultiplierDirectionAndRemainder(t *testing.T) {
+func TestCumulativeBillingAcrossSmallCharges(t *testing.T) {
 	for _, tc := range []struct {
-		direction                             string
-		multiplier, factor, billed, remainder int64
+		direction                  string
+		multiplier, factor, billed int64
 	}{
-		{"total", 15000, 2, 21, 0},
-		{"upload", 15000, 1, 4, 5000},
-		{"download", 2500, 1, 1, 0},
+		{"total", 15000, 2, 21},
+		{"upload", 15000, 1, 4},
+		{"download", 2500, 1, 1},
 	} {
 		t.Run(tc.direction, func(t *testing.T) {
 			m := testManager(t)
@@ -205,13 +196,13 @@ func TestBillingMultiplierDirectionAndRemainder(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			s.Close()
+			s.Finish()
 			rows := flushUsage(t, m)
 			if len(rows) != 1 {
 				t.Fatal(rows)
 			}
 			u := rows[0]
-			if u.Uplink != 3 || u.Downlink != 4 || u.Billed != tc.billed || u.Remainder != tc.remainder || u.Connections != 0 {
+			if u.Uplink != 3 || u.Downlink != 4 || u.Billed != tc.billed || u.Connections != 0 {
 				t.Fatal(u)
 			}
 			observations := m.Observations()
@@ -221,7 +212,7 @@ func TestBillingMultiplierDirectionAndRemainder(t *testing.T) {
 		})
 	}
 }
-func TestExplicitUsageResetIsMonotonic(t *testing.T) {
+func TestExplicitResetFollowsController(t *testing.T) {
 	m := testManager(t)
 	p := testPolicy()
 	authorize(t, m, p)
@@ -229,7 +220,7 @@ func TestExplicitUsageResetIsMonotonic(t *testing.T) {
 	if err := s.Charge(10, true); err != nil {
 		t.Fatal(err)
 	}
-	s.Close()
+	s.Finish()
 	p.ResetSequence = "1"
 	authorize(t, m, p)
 	rows := flushUsage(t, m)
@@ -240,44 +231,14 @@ func TestExplicitUsageResetIsMonotonic(t *testing.T) {
 	if err := s.Charge(5, true); err != nil {
 		t.Fatal(err)
 	}
-	s.Close()
+	s.Finish()
 	p.ResetSequence = "0"
 	authorize(t, m, p)
 	rows = flushUsage(t, m)
-	if rows[0].Billed != 5 || rows[0].ResetSequence != "1" {
-		t.Fatal("older reset rolled counters back", rows)
+	if rows[0].Billed != 0 || rows[0].ResetSequence != "0" {
+		t.Fatal("controller reset was ignored", rows)
 	}
 }
-func TestLedgerHealthRejectsStaleAndFaultedStorage(t *testing.T) {
-	m := testManager(t)
-	p := testPolicy()
-	authorize(t, m, p)
-	for _, tc := range []struct {
-		name string
-		set  func()
-	}{
-		{"no_persisted_batch", func() { m.persisted.Store(nil) }},
-		{"persistence_overdue", func() { old := time.Now().Add(-time.Minute); m.persisted.Store(&old) }},
-		{"storage_fault", func() { m.fault.Store(true) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tc.set()
-			if m.Healthy() || m.HealthReason() != tc.name || m.Report()["storage_error"] != true {
-				t.Fatal(m.HealthReason())
-			}
-			if s, err := m.Open(context.Background(), p.Tag, p.Email, "192.0.2.1", func() {}); err == nil {
-				s.Close()
-				t.Fatal("unhealthy ledger admitted user")
-			}
-			m.fault.Store(false)
-			m.markPersisted()
-		})
-	}
-	if !m.Healthy() || m.HealthReason() != "healthy" {
-		t.Fatal(m.HealthReason())
-	}
-}
-
 func TestSourceAdmissionDoesNotHoldPolicyOrAccountLocks(t *testing.T) {
 	m := testManager(t)
 	p := testPolicy()
@@ -293,7 +254,7 @@ func TestSourceAdmissionDoesNotHoldPolicyOrAccountLocks(t *testing.T) {
 	go func() {
 		s, err := m.Open(ctx, p.Tag, p.Email, "192.0.2.1", func() {})
 		if s != nil {
-			s.Close()
+			s.Finish()
 		}
 		done <- err
 	}()
@@ -342,7 +303,7 @@ func TestClientLimitClosesExistingSessions(t *testing.T) {
 					t.Fatal("over-limit traffic admitted")
 				}
 			} else {
-				if err := m.flush(false); err != nil {
+				if err := m.flush(); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -352,5 +313,96 @@ func TestClientLimitClosesExistingSessions(t *testing.T) {
 				t.Fatal("session remained active")
 			}
 		})
+	}
+}
+
+func TestBoundSourceBypassesBusyDatabase(t *testing.T) {
+	m := testManager(t)
+	p := testPolicy()
+	p.IPLimit = 1
+	authorize(t, m, p)
+	openSession(t, m, p).Finish()
+	tx, err := m.store.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	s, err := m.Open(ctx, p.Tag, p.Email, "::ffff:192.0.2.1", func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Finish()
+}
+
+func TestTrafficSamplingDoesNotBlockAdmission(t *testing.T) {
+	m := testManager(t)
+	m.SetClientTraffic(ClientTrafficPolicy{Limit: 10, Percent: 100, ResetDay: 1})
+	started, resume := make(chan struct{}), make(chan struct{})
+	m.traffic.mu.Lock()
+	m.traffic.read = func() (map[string][2]uint64, error) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-resume
+		return map[string][2]uint64{"test": {12, 0}}, nil
+	}
+	m.traffic.mu.Unlock()
+	done := make(chan struct{})
+	go func() { defer close(done); m.traffic.sample(time.Now()) }()
+	<-started
+	result := make(chan bool, 1)
+	go func() { result <- m.allowClientTraffic() }()
+	select {
+	case allowed := <-result:
+		if !allowed {
+			t.Error("lost previous decision")
+		}
+	case <-time.After(time.Second):
+		t.Error("admission blocked on sampling")
+	}
+	close(resume)
+	<-done
+	if m.allowClientTraffic() {
+		t.Fatal("sample was not published")
+	}
+}
+
+func TestTrafficDecisionResetsAtUTCMonthBoundary(t *testing.T) {
+	m := testManager(t)
+	m.SetClientTraffic(ClientTrafficPolicy{Limit: 10, Percent: 100, ResetDay: 31})
+	before := time.Date(2026, 2, 27, 23, 59, 59, 0, time.UTC)
+	m.traffic.mu.Lock()
+	defer m.traffic.mu.Unlock()
+	m.traffic.addLocked(before, 11, 0)
+	m.traffic.publishLocked(before)
+	if d := m.traffic.decision.Load(); d.allowed || !d.resetTomorrow {
+		t.Fatal(d)
+	}
+	m.traffic.publishLocked(before.Add(time.Second))
+	if !m.allowClientTraffic() {
+		t.Fatal("February reset was not applied")
+	}
+}
+
+func TestUnlimitedChargingSkipsRateBucket(t *testing.T) {
+	m := testManager(t)
+	p := testPolicy()
+	p.SpeedLimit = 1
+	authorize(t, m, p)
+	s := openSession(t, m, p)
+	if !s.account.speedLimited.Load() {
+		t.Fatal("speed cap not installed")
+	}
+	p.SpeedLimit = 0
+	authorize(t, m, p)
+	// An exhausted bucket would block forever if the unlimited path still consulted it.
+	s.account.bucket.SetBurst(0)
+	s.account.bucket.SetLimit(0)
+	if err := s.Charge(1024, true); err != nil {
+		t.Fatal(err)
 	}
 }

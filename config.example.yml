@@ -1,15 +1,7 @@
-# Copy to config.yml and supply the credentials from the controller.
-# This example contains no usable token or key.
-master_url: "http://localhost:8080"
+# Supply the controller's HTTPS URL and client token for the outbound WSS connection.
+master_url: "https://panel.example.com"
 token: ""
-master_public_key: ""
 
-# auto: WebSocket -> HTTP -> Pull, periodically retrying WebSocket.
-# websocket / http: only initiate that transport.
-# pull: no outbound connection; the controller polls the management API.
-connection_mode: "auto"
-listen_port: "23889"
-hide_port_on_ws: true
 log_level: "info"
 log_path: "/var/log/shion-agent/shion-agent.log"
 
