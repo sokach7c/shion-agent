@@ -13,6 +13,28 @@ import (
 	"github.com/sokach7c/shion-agent/internal/strictjson"
 )
 
+func TestIdleSyncLeavesMaintenanceAvailable(t *testing.T) {
+	m := New(filepath.Join(t.TempDir(), "state.json"))
+	defer m.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	first := true
+	m.Sync(ctx, SyncDeps{
+		Exchange: func(context.Context, []byte) ([]byte, error) {
+			if !first {
+				cancel()
+			}
+			first = false
+			m.WakeSync()
+			return []byte("{}"), nil
+		},
+		Maintenance: func(func() error) error {
+			t.Fatal("idle sync requested maintenance")
+			return nil
+		},
+	})
+}
+
 func TestWakeSyncAppliesFullGrantAlongsideLedgerDiagnostic(t *testing.T) {
 	m := New(filepath.Join(t.TempDir(), "state.json"))
 	defer m.Close()

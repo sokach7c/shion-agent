@@ -56,6 +56,21 @@ func (s *Service) OpenFakeSite(origin string) error {
 	return first
 }
 
+// Broken reports unreadable persisted state, independent of listener health.
+func (m *FakeSites) Broken() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.broken {
+		return true
+	}
+	for _, site := range m.sites {
+		if site.snap.Load().broken {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *FakeSites) registryPath() string { return filepath.Join(m.dir, "fake-sites.json") }
 
 func (m *FakeSites) saveRegistry() error {

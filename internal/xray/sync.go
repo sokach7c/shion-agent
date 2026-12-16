@@ -179,10 +179,12 @@ func (m *Manager) Sync(ctx context.Context, deps SyncDeps) {
 				if err := m.requestGeodata(ctx, exchange); err != nil {
 					logging.Failure("geodata.config", "stage", "request", "cause", logging.Cause(err))
 				}
-				if err := guard(func() error { return m.processPublication(ctx) }); err != nil {
-					logging.Failure("xray.publication", "cause", logging.Cause(err))
-				} else {
-					logging.Recovered("xray.publication")
+				if m.hasPendingPublication() {
+					if err := guard(func() error { return m.processPublication(ctx) }); err != nil {
+						logging.Failure("xray.publication", "cause", logging.Cause(err))
+					} else {
+						logging.Recovered("xray.publication")
+					}
 				}
 			}
 		}

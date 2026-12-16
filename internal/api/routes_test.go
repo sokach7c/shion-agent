@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/sokach7c/shion-agent/internal/config"
 	"github.com/sokach7c/shion-agent/internal/maintenance"
@@ -16,6 +18,40 @@ import (
 	"github.com/sokach7c/shion-agent/internal/transport"
 	"github.com/sokach7c/shion-agent/internal/xray"
 )
+
+func TestUpgradeWaitsForMaintenanceButRejectsPendingRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := &maintenance.Gate{}
+		h := New(Deps{Gate: gate, Config: &config.Config{}})
+		call := func() int {
+			response := httptest.NewRecorder()
+			h.HandleAgentUpgrade(response, httptest.NewRequest("POST", "/", strings.NewReader("{}")))
+			return response.Code
+		}
+		release, err := gate.Acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(time.Second, release)
+		// An invalid manifest reaches request validation only after the gate opens.
+		if got := call(); got != http.StatusBadRequest {
+			t.Fatalf("blocked after release: %d", got)
+		}
+		release, err = gate.Acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if _, err := gate.AcquireWait(t.Context(), time.Second); err != maintenance.ErrBusy {
+			t.Fatal(err)
+		}
+		gate.RequestRestart()
+		start := time.Now()
+		if call() != http.StatusConflict || time.Since(start) != 0 {
+			t.Fatal("pending restart must reject immediately")
+		}
+	})
+}
 
 func TestMigrationRetryAfterVisibleRename(t *testing.T) {
 	path := t.TempDir() + "/config.yml"

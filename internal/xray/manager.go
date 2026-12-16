@@ -300,10 +300,12 @@ func (m *Manager) Load() (resultErr error) {
 			} `json:"authorization"`
 		}
 		if err := json.Unmarshal(data, &legacy); err != nil {
+			m.fault = "snapshot_invalid"
 			return err
 		}
 		if raw := legacy.Authorization.Views[s.Publication.Revision]; raw != nil {
 			if err := json.Unmarshal(raw, &s.Authorization.Entries); err != nil {
+				m.fault = "snapshot_invalid"
 				return err
 			}
 		}

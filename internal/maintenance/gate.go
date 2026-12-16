@@ -3,9 +3,11 @@
 package maintenance
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var (
@@ -35,6 +37,32 @@ func (g *Gate) Acquire() (func(), error) {
 		return nil, ErrRestartPending
 	}
 	return g.mu.Unlock, nil
+}
+
+// AcquireWait tolerates brief contention without leaving a blocked goroutine behind.
+func (g *Gate) AcquireWait(ctx context.Context, timeout time.Duration) (func(), error) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	retry := time.NewTicker(50 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		if g.RestartPending() {
+			return nil, ErrRestartPending
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if release, err := g.Acquire(); err != ErrBusy {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, ErrBusy
+		case <-retry.C:
+		}
+	}
 }
 
 // Run executes fn synchronously while holding the gate.

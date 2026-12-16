@@ -161,17 +161,13 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 			return true, err
 		},
 	})
-	var startupErr error
 	if err := managedService.Certificates.Recover(); err != nil {
-		startupErr = err
 		slog.Error("Certificate recovery required; management remains available", "event", "certificate.recovery", "cause", logging.Cause(err))
 	}
 	if err := managedService.OpenFakeSite(cfg.MasterURL); err != nil {
-		startupErr = errors.Join(startupErr, err)
 		slog.Error("Fake site startup unavailable", "event", "fake_site.startup", "cause", logging.Cause(err))
 	}
 	if err := xrayManager.Load(); err != nil {
-		startupErr = errors.Join(startupErr, err)
 		slog.Error("Snapshot or runtime unavailable; management remains available", "event", "xray.startup", "cause", logging.Cause(err))
 	}
 	probeManager := probe.New(ctx, xrayManager)
@@ -215,10 +211,10 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 	}()
 	if token := os.Getenv(upgradeEnv); token != "" {
 		binary, err := os.Executable()
-		if err == nil && startupErr == nil && xrayManager.AuthorizationReport()["storage_error"] == false {
+		if err == nil && upgradeHealthy(xrayManager.Status().Error, xrayManager.AuthorizationReport(), managedService.FakeSite.Broken()) {
 			err = selfupdate.Finish(binary, token, false)
 		} else {
-			err = errors.Join(err, startupErr, errors.New("upgrade startup health check failed"))
+			err = errors.Join(err, errors.New("upgrade startup health check failed"))
 		}
 		if err != nil {
 			return err
@@ -230,4 +226,9 @@ func serveAgent(cfg *config.Config, cfgFile string, memLimitMB int64, restart *a
 	<-ctx.Done()
 	slog.Info("Management transport stopped; draining managed operations and core", "event", "agent.shutdown")
 	return nil
+}
+
+// Listener and certificate failures can be repaired over the management channel.
+func upgradeHealthy(xrayError string, report map[string]any, brokenSites bool) bool {
+	return xrayError != "snapshot_invalid" && report["storage_error"] == false && !brokenSites
 }

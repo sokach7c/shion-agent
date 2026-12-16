@@ -208,6 +208,16 @@ func (m *Manager) receivePublication(p Publication) error {
 	return nil
 }
 
+func (m *Manager) hasPendingPublication() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pendingReadyLocked()
+}
+
+func (m *Manager) pendingReadyLocked() bool {
+	return m.state.Pending != nil && (m.state.PendingStage == "received" || m.state.PendingStage == "waiting_resources")
+}
+
 func (m *Manager) processPublication(ctx context.Context) error {
 	if m.geodata != nil {
 		return m.geodata.WithResources(func() error { return m.applyPending(ctx) })
@@ -218,7 +228,7 @@ func (m *Manager) processPublication(ctx context.Context) error {
 func (m *Manager) applyPending(ctx context.Context) error {
 	m.mu.Lock()
 	p := m.state.Pending
-	if p == nil || (m.state.PendingStage != "received" && m.state.PendingStage != "waiting_resources") {
+	if !m.pendingReadyLocked() {
 		m.mu.Unlock()
 		return nil
 	}

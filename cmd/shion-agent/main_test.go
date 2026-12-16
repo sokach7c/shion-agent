@@ -10,6 +10,17 @@ import (
 	"github.com/sokach7c/shion-agent/internal/selfupdate"
 )
 
+func TestUpgradeStartupHealth(t *testing.T) {
+	ledger := map[string]any{"storage_error": false}
+	if !upgradeHealthy("startup_failed", ledger, false) {
+		t.Fatal("runtime startup failure must allow management recovery")
+	}
+	if upgradeHealthy("snapshot_invalid", ledger, false) || upgradeHealthy("", ledger, true) ||
+		upgradeHealthy("", map[string]any{"storage_error": true}, false) || upgradeHealthy("", nil, false) {
+		t.Fatal("unreadable local state passed upgrade health check")
+	}
+}
+
 func TestFailedExecRestoresAndRunsOldBinary(t *testing.T) {
 	if path := os.Getenv("SHION_TEST_EXEC_PATH"); path != "" {
 		token, err := selfupdate.Pending(path)

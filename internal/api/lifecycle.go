@@ -27,16 +27,16 @@ import (
 )
 
 func (h *Handler) HandleAgentUpgrade(w http.ResponseWriter, r *http.Request) {
-	if runtime.GOOS != "linux" {
-		httpapi.Error(w, http.StatusBadRequest, "Agent release upgrades require Linux")
-		return
-	}
-	release, err := h.gate.Acquire()
+	release, err := h.gate.AcquireWait(r.Context(), 10*time.Second)
 	if err != nil {
 		writeGateError(w, err)
 		return
 	}
 	defer release()
+	if runtime.GOOS != "linux" {
+		httpapi.Error(w, http.StatusBadRequest, "Agent release upgrades require Linux")
+		return
+	}
 	var update struct {
 		Manifest     selfupdate.Envelope `json:"manifest"`
 		DownloadURL  string              `json:"download_url"`

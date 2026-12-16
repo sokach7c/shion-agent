@@ -88,7 +88,9 @@ func TestFakeSiteStartupRetriesAfterPortReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer occupied.Close()
-	f := (&FakeSites{dir: t.TempDir()}).newSite("1")
+	sites := &FakeSites{dir: t.TempDir()}
+	f := sites.newSite("1")
+	sites.sites = map[string]*FakeSite{"1": f}
 	if err := os.MkdirAll(f.root, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +103,9 @@ func TestFakeSiteStartupRetriesAfterPortReleased(t *testing.T) {
 		t.Fatal("started while port occupied")
 	}
 	defer f.Close()
+	if sites.Broken() {
+		t.Fatal("a busy listener is not corrupt state")
+	}
 	occupied.Close()
 	select {
 	case <-f.retryDone:
@@ -109,6 +114,22 @@ func TestFakeSiteStartupRetriesAfterPortReleased(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("startup retry timed out")
+	}
+}
+
+func TestFakeSiteUnreadableStateBlocksUpgrade(t *testing.T) {
+	for _, file := range []string{"fake-sites.json", "fake-sites/42/fake-site.json"} {
+		dir := t.TempDir()
+		if err := writeJSON(filepath.Join(dir, "fake-sites.json"), []string{"42"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSON(filepath.Join(dir, file), 42); err != nil {
+			t.Fatal(err)
+		}
+		s := New(dir, Deps{})
+		if s.OpenFakeSite("http://controller") == nil || !s.FakeSite.Broken() {
+			t.Fatalf("accepted invalid %s", file)
+		}
 	}
 }
 
