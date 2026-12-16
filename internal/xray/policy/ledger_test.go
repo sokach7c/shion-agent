@@ -118,6 +118,33 @@ func TestBaselineRestoresAndRaisesCounters(t *testing.T) {
 	}
 }
 
+func TestTrafficDayRolloverSurvivesClockRollbackAndRestart(t *testing.T) {
+	m := testManager(t)
+	today := time.Now().Unix() / 86400
+	baseline := TrafficDays{}
+	for day := today - 30; day <= today; day++ {
+		baseline[day] = DayTraffic{Rx: 1}
+	}
+	policy := ClientTrafficPolicy{ResetDay: 1, BaselineDays: baseline}
+	m.SetClientTraffic(policy)
+	flushUsage(t, m)
+
+	// Cross UTC midnight, then refresh the policy and flush on the previous day.
+	m.traffic.mu.Lock()
+	m.traffic.addLocked(time.Unix((today+1)*86400, 0), 2, 0)
+	m.traffic.mu.Unlock()
+	m.SetClientTraffic(policy)
+	if err := m.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := New(m.path)
+	defer reopened.Stop()
+	days := reopened.Report()["client_traffic_days"].(TrafficDays)
+	if len(days) != 31 || days[today+1].Rx != 2 || days[today-29].Rx != 1 || days[today-30].Rx != 0 {
+		t.Fatal("incorrect traffic retention after restart", days)
+	}
+}
+
 func TestTrafficBaselineBlocksAfterReinstall(t *testing.T) {
 	m := testManager(t)
 	day := time.Now().Unix() / 86400
@@ -227,8 +254,8 @@ func TestSamplingFailureAndFinalFlush(t *testing.T) {
 	manager.traffic.read = func() (map[string][2]uint64, error) { return nil, nil }
 	manager.traffic.mu.Unlock()
 	manager.traffic.sample(time.Now())
-	if manager.allowClientTraffic() || manager.Report()["client_traffic_sample_error"] != true {
-		t.Fatal("empty sample admitted")
+	if !manager.allowClientTraffic() || manager.Report()["client_traffic_sample_error"] != true {
+		t.Fatal("single failure should be reported without blocking traffic")
 	}
 	manager.SetClientTraffic(ClientTrafficPolicy{ResetDay: 1})
 	if !manager.allowClientTraffic() {

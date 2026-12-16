@@ -23,6 +23,18 @@
 - 标准运行路径：二进制 `/usr/local/bin/shion-agent`、配置 `/etc/shion-agent/config.yml`、状态 `state_dir`（默认 `/var/lib/shion-agent`：`xray/`、`geodata/`、`managed/`、`tools/`、`instance-id`，由 `config.Paths()` 派生，禁止再写死路径）、日志 `/var/log/shion-agent`、单元 `shion-agent.service`。旧版布局（`/etc/shion-agent` 下的 GEO 与伪装站内容、`xray/` 下的运维状态）启动时经 `cmd/shion-agent/layout.go` 一次性迁移。
 - `tools_enabled` 同时管控工具脚本与证书部署后命令；证书文件只能写入 `certificate_paths` 白名单目录（错误码 `path_not_allowed` / `command_disabled`）。主控仍被完全信任可下发配置与文件，安全模型以此为前提。
 
+## 测试要求
+
+本项目**不追求高测试覆盖率**，**单元测试不必覆盖所有功能，仅针对核心代码编写即可**，只守护高风险核心不变量：
+
+- **禁止 Docker / 容器构建测试**：日常开发与验证禁止执行 Docker 镜像构建或拉起容器做冒烟/集成测试，除非用户明确要求。
+- **仅针对核心代码覆盖**：策略执行与计费账本（限速、限额、连接数、IP 过滤/绑定、SQLite 持久化与并发 `-race` 安全）；授权热更新与 `strictjson` 跨端协议边界；证书部署/自更新验签等安全敏感路径。非核心外围功能不强制补单测。
+- **明确不写的测试**：
+  - 禁止为薄封装、常量/默认值、日志文案、脱敏截断细节或内部锁/字段实现单独补零散测试文件。
+  - 禁止为运维脚本（升级/卸载）堆砌重度 Mock `systemd`/`flock` 环境的沙箱矩阵测试（脚本以 `bash -n` 与 `shellcheck` 为主，至多保留极简语法/主路径校验）。
+  - 禁止在非核心外围模块（如探针背压、GEO 下载重试、FakeSite 状态机组合）堆砌大量低概率排列组合测试。
+- **组织原则**：按包内核心职责聚合，**禁止为单个 bug 零散新开 `*_test.go`**；优先用少量高信号行为测试（配表驱动）覆盖主路径与并发安全。
+
 ## 验证命令
 
 ```sh

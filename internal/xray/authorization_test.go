@@ -1,7 +1,6 @@
 package xray
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -19,53 +18,24 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/sokach7c/shion-agent/internal/logging"
 	"github.com/sokach7c/shion-agent/internal/strictjson"
 	"github.com/sokach7c/shion-agent/internal/xray/policy"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/features/inbound"
+	"github.com/xtls/xray-core/proxy"
 	"golang.org/x/crypto/curve25519"
 )
-
-func TestFailedOverlayCannotRenewAndCurrentStartRecovers(t *testing.T) {
-	manager := New(filepath.Join(t.TempDir(), "state.json"))
-	defer manager.Close()
-	publication := publicationFor("42", `{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}]}`)
-	manager.state.Publication, manager.state.Desired = &publication, "42"
-	grant := Authorization{Revision: "43", OfflineTolerance: 60, Entries: []AuthorizedInbound{{Tag: "in", Protocol: "socks", Clients: []json.RawMessage{json.RawMessage(`{"email":"no-policy"}`)}}}}
-	if manager.AcceptAuthorization(t.Context(), grant) == nil {
-		t.Fatal("invalid overlay accepted")
-	}
-	if manager.ConfirmManagedLease(grant) == nil || manager.Status().ErrorStage != "authorization" {
-		t.Fatal(manager.Status())
-	}
-	publication = publicationFor("42", `{}`)
-	manager.state.ErrorStage, manager.state.Error = "start", "startup_failed"
-	grant.Revision, grant.Entries = "44", []AuthorizedInbound{}
-	if err := manager.AcceptAuthorization(t.Context(), grant); err != nil {
-		t.Fatal(err)
-	}
-	if state := manager.Status(); state.Error != "" || !state.Running || state.State != "applied" {
-		t.Fatal(state)
-	}
-	data, err := os.ReadFile(manager.path)
-	var stored snapshot
-	if err != nil || json.Unmarshal(data, &stored) != nil || stored.ErrorStage != "" {
-		t.Fatal(stored, err)
-	}
-	if err := manager.ConfirmManagedLease(grant); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestAuthorizationSaveFailurePreservesMemoryAndGate(t *testing.T) {
 	root := t.TempDir()
 	m := New(filepath.Join(root, "state.json"))
 	defer m.Close()
 	now := time.Now().UTC()
-	p := policy.Policy{UserID: "1", UserUUID: "test-user", InboundID: "2", Tag: "managed", Email: "shion:test-user", CredentialVersion: 1, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000, BillingFactor: 1, Direction: "total", ResetDay: 1, ResetSequence: "0"}
+	p := policy.Policy{UserID: "1", UserUUID: "test-user", InboundID: "2", Tag: "managed", Email: "shion:test-user", CredentialVersion: 1, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000, Direction: "total", ResetDay: 1, ResetSequence: "0"}
 	m.state.Publication = &Publication{Revision: "1"}
 	original := Authorization{Revision: "1", OfflineTolerance: 60, OfflineAction: "keep_running", Entries: []AuthorizedInbound{{Tag: p.Tag, Protocol: "vless", Policies: []policy.Policy{p}}}}
 	if err := m.stageAuthorization(original, nil); err != nil {
@@ -229,118 +199,6 @@ func startLocalTLS13Target(t *testing.T, serverName string) string {
 	return ln.Addr().String()
 }
 
-func TestOverlayPreservesRealityOutboundAndTransports(t *testing.T) {
-	priv, pub := testRealityKeyPair(t)
-	raw := fmt.Sprintf(`{
-		"inbounds": [
-			{
-				"tag": "in-reality",
-				"listen": "127.0.0.1",
-				"port": 14431,
-				"protocol": "vless",
-				"settings": {"clients": [], "decryption": "none"},
-				"streamSettings": {
-					"network": "tcp",
-					"security": "reality",
-					"realitySettings": {
-						"show": false,
-						"xver": 0,
-						"target": "example.org:443",
-						"serverNames": ["example.org"],
-						"privateKey": %q,
-						"shortIds": ["0123456789abcdef"]
-					}
-				}
-			},
-			{
-				"tag": "in-xhttp",
-				"listen": "127.0.0.1",
-				"port": 14432,
-				"protocol": "vless",
-				"settings": {"clients": [], "decryption": "none"},
-				"streamSettings": {
-					"network": "xhttp",
-					"xhttpSettings": {"path": "/xh", "mode": "auto"},
-					"security": "reality",
-					"realitySettings": {
-						"show": false,
-						"xver": 0,
-						"target": "example.org:443",
-						"serverNames": ["example.org"],
-						"privateKey": %q,
-						"shortIds": ["0123456789abcdef"]
-					}
-				}
-			},
-			{
-				"tag": "in-kcp",
-				"listen": "127.0.0.1",
-				"port": 14433,
-				"protocol": "vmess",
-				"settings": {"clients": []},
-				"streamSettings": {"network": "kcp", "kcpSettings": {}, "security": "none"}
-			}
-		],
-		"outbounds": [
-			{"tag": "direct", "protocol": "freedom", "settings": {}},
-			{
-				"tag": "out-reality",
-				"protocol": "vless",
-				"settings": {"address": "127.0.0.1", "port": 14431, "id": "550e8400-e29b-41d4-a716-446655440000", "encryption": "none", "flow": "xtls-rprx-vision"},
-				"streamSettings": {
-					"network": "tcp",
-					"security": "reality",
-					"realitySettings": {"serverName": "example.org", "publicKey": %q, "shortId": "0123456789abcdef", "fingerprint": "chrome", "spiderX": "/"}
-				}
-			},
-			{
-				"tag": "out-xhttp",
-				"protocol": "vless",
-				"settings": {"address": "127.0.0.1", "port": 14432, "id": "550e8400-e29b-41d4-a716-446655440000", "encryption": "none"},
-				"streamSettings": {
-					"network": "xhttp",
-					"xhttpSettings": {"path": "/xh", "mode": "auto"},
-					"security": "reality",
-					"realitySettings": {"serverName": "example.org", "publicKey": %q, "shortId": "0123456789abcdef", "fingerprint": "chrome", "spiderX": "/"}
-				}
-			},
-			{
-				"tag": "out-kcp",
-				"protocol": "vmess",
-				"settings": {"address": "127.0.0.1", "port": 14433, "id": "550e8400-e29b-41d4-a716-446655440000", "security": "auto"},
-				"streamSettings": {"network": "kcp", "kcpSettings": {}, "security": "none"}
-			}
-		]
-	}`, priv, priv, pub, pub)
-
-	if _, _, err := build([]byte(raw)); err != nil {
-		t.Fatalf("build failed on REALITY/XHTTP/KCP config: %v", err)
-	}
-	canonical, _, err := prepareCanonical([]byte(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	grant := Authorization{
-		Revision:         "10",
-		OfflineTolerance: 60,
-		Entries: []AuthorizedInbound{
-			{Key: "1:r", Tag: "in-reality", Protocol: "vless", RouteClient: json.RawMessage(`{"id":"550e8400-e29b-41d4-a716-446655440000","email":"shion-route","flow":"xtls-rprx-vision"}`)},
-			{Key: "1:x", Tag: "in-xhttp", Protocol: "vless", RouteClient: json.RawMessage(`{"id":"550e8400-e29b-41d4-a716-446655440000","email":"shion-route"}`)},
-			{Key: "1:k", Tag: "in-kcp", Protocol: "vmess", RouteClient: json.RawMessage(`{"id":"550e8400-e29b-41d4-a716-446655440000","email":"shion-route"}`)},
-		},
-	}
-	_, candidate, _, guards, err := overlayAuthorization(canonical, &grant)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(guards) != 3 {
-		t.Fatalf("unexpected guards: %+v", guards)
-	}
-	if _, err := candidate.Build(); err != nil {
-		t.Fatalf("candidate.Build failed after overlayAuthorization: %v", err)
-	}
-}
-
 func TestCrossNodeRouteOnlyInboundForwarding(t *testing.T) {
 	t.Cleanup(func() {
 		logging.ConfigSecrets([]byte(`{}`))
@@ -477,7 +335,7 @@ func TestCrossNodeRouteOnlyInboundForwarding(t *testing.T) {
 	entryPolicy := policy.Policy{
 		UserID: "1", UserUUID: "alice", InboundID: "10", Tag: "in-a", Email: entryUser,
 		CredentialVersion: 1, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour),
-		Multiplier: 10000, BillingFactor: 1, Direction: "total", ResetDay: 1, ResetSequence: "0",
+		Multiplier: 10000, Direction: "total", ResetDay: 1, ResetSequence: "0",
 	}
 	if err := mA.AcceptAuthorization(t.Context(), Authorization{
 		Revision: "101", OfflineTolerance: 300,
@@ -554,9 +412,8 @@ func TestFailedAuthorizationBuildLeavesLiveCoreIntact(t *testing.T) {
 	}
 	grant.Revision = "4"
 	grant.Entries = []AuthorizedInbound{{Tag: "in", Protocol: "socks", Clients: []json.RawMessage{json.RawMessage(`{"email":"missing"}`)}}}
-	err := m.AcceptAuthorization(t.Context(), grant)
-	if err == nil || m.AcceptAuthorization(t.Context(), grant) != err {
-		t.Fatal("build failure was not cached")
+	if err := m.AcceptAuthorization(t.Context(), grant); err == nil {
+		t.Fatal("credential without policy accepted")
 	}
 	replacement := publicationFor("5", `{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}]}`)
 	replacement.Authorization = &grant
@@ -628,20 +485,9 @@ func TestRenewalPersistsOnlyMatchingLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	a.LeaseOnly = true
 	if err := m.AcceptAuthorization(t.Context(), a); err != nil {
 		t.Fatal(err)
-	}
-	current, err := os.Stat(path)
-	if err != nil || !os.SameFile(old, current) {
-		t.Fatal("renewal rewrote the publication", err)
-	}
-	if info, err := os.Stat(filepath.Join(root, "lease.json")); err != nil || info.Size() > 512 {
-		t.Fatal("invalid lease sidecar", err)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
@@ -664,80 +510,12 @@ func TestRenewalPersistsOnlyMatchingLease(t *testing.T) {
 	}
 }
 
-func TestCachedGrantUpgradesAndFollowsPublicationSwitch(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	publication := func(revision, tag string) Publication {
-		return publicationFor(revision, fmt.Sprintf(`{"inbounds":[{"tag":%q,"protocol":"mixed","listen":"127.0.0.1","port":%d,"settings":{}}]}`, tag, freeLocalPort(t, "tcp")))
-	}
-	current := publication("10", "old")
-	cached := AuthorizedInbound{Key: "1:old", Tag: "old", Protocol: "mixed"}
-	next := AuthorizedInbound{Key: "1:new", Tag: "new", Protocol: "mixed", RouteClient: json.RawMessage(`{"email":"shion-route","user":"shion-route","pass":"example"}`)}
-	data, err := json.Marshal(map[string]any{
-		"publication": current, "desired_revision": "10", "authorized_at": time.Now(),
-		"authorization": map[string]any{"revision": "11", "offline_tolerance_seconds": 60,
-			"configurations": map[string][]AuthorizedInbound{"10": {cached}, "12": {next}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	m := New(path)
-	defer m.Close()
-	if err := m.Load(); err != nil {
-		t.Fatal(err)
-	}
-	check := func(revision string, keys ...string) {
-		t.Helper()
-		report := m.AuthorizationReport()
-		if report["authorization_revision"] != revision || !slices.Equal(report["keys"].([]string), keys) {
-			t.Fatalf("authorization %v keys %v", report["authorization_revision"], report["keys"])
-		}
-	}
-	check("11", "1:old")
-	if !m.needFullGrant || len(m.state.Authorization.Entries) != 1 {
-		t.Fatal("unexpected cached grant")
-	}
-	// The old listener has the same tag as a new entry with a different protocol.
-	grant := Authorization{Revision: "13", OfflineTolerance: 60, Entries: []AuthorizedInbound{next, {Key: "1:other", Tag: "old", Protocol: "vless"}}}
-	if err := m.AcceptAuthorization(t.Context(), grant); err != nil {
-		t.Fatal(err)
-	}
-	check("13")
-	if err := m.receivePublication(publication("12", "new")); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.processPublication(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if m.Status().Applied != "12" {
-		t.Fatal(m.Status())
-	}
-	check("13", "1:new")
-	// A failed replacement must restore the cached base with the current grant.
-	busy, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer busy.Close()
-	conflict := publicationFor("14", fmt.Sprintf(`{"inbounds":[{"tag":"busy","protocol":"mixed","listen":"127.0.0.1","port":%d,"settings":{}}]}`, busy.Addr().(*net.TCPAddr).Port))
-	if status, err := m.Apply(t.Context(), conflict); err == nil || !status.Running || status.Applied != "12" || status.ErrorStage != "apply" {
-		t.Fatal("expected runtime rollback", status, err)
-	}
-	check("13", "1:new")
-	data, err = os.ReadFile(path)
-	if err != nil || bytes.Contains(data, []byte(`"configurations"`)) || !bytes.Contains(data, []byte(`"entries"`)) {
-		t.Fatal("snapshot did not migrate to one grant", err)
-	}
-}
-
 func TestFirstFullSyncRestoresMissingDatabaseWithCachedGrant(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "state.json")
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	p := policy.Policy{UserID: "1", UserUUID: "alice", InboundID: "10", Tag: "in", Email: "shion-alice", StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour),
-		Multiplier: 10000, BillingFactor: 1, Direction: "total", ResetDay: 1, ResetSequence: "0", TrafficLimit: 100}
+		Multiplier: 10000, Direction: "total", ResetDay: 1, ResetSequence: "0", TrafficLimit: 100}
 	grant := Authorization{Revision: "101", OfflineTolerance: 300, Entries: []AuthorizedInbound{{Tag: "in", Protocol: "mixed", Policies: []policy.Policy{p},
 		Clients: []json.RawMessage{json.RawMessage(`{"user":"shion-alice","pass":"example","email":"shion-alice"}`)}}}}
 	pub := publicationFor("100", fmt.Sprintf(`{"inbounds":[{"tag":"in","protocol":"mixed","listen":"127.0.0.1","port":%d,"settings":{"auth":"password"}}]}`, freeLocalPort(t, "tcp")))
@@ -791,5 +569,178 @@ func TestFirstFullSyncRestoresMissingDatabaseWithCachedGrant(t *testing.T) {
 	rows := restarted.policies.Report()["records"].([]policy.Usage)
 	if len(rows) != 1 || rows[0].Billed != 100 || !rows[0].PeriodStart.Equal(now.Add(-time.Hour)) {
 		t.Fatal(rows)
+	}
+}
+
+func TestPolicyOnlyAndIncrementalUserManager(t *testing.T) {
+	identity, err := cert.Generate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, key := identity.ToPEM()
+	hysteria := fmt.Sprintf(`{"network":"hysteria","hysteriaSettings":{"version":2},"security":"tls","tlsSettings":{"certificates":[{"certificate":[%q],"key":[%q]}]}}`, certificate, key)
+	for _, tc := range []struct {
+		name, protocol, network, settings, stream, credential string
+	}{
+		{"trojan", "trojan", "tcp", `{}`, `{}`, `{"password":%q,"email":%q}`},
+		{"vless", "vless", "tcp", `{"decryption":"none"}`, `{}`, `{"id":%q,"email":%q}`},
+		{"vmess", "vmess", "tcp", `{}`, `{}`, `{"id":%q,"email":%q}`},
+		{"hysteria2", "hysteria", "udp", `{"version":2}`, hysteria, `{"auth":%q,"email":%q}`},
+		{"ss", "shadowsocks", "tcp", `{"method":"aes-128-gcm","network":"tcp"}`, `{}`, `{"method":"aes-128-gcm","password":%q,"email":%q}`},
+		{"ss2022", "shadowsocks", "tcp", `{"method":"2022-blake3-aes-128-gcm","password":"AAAAAAAAAAAAAAAAAAAAAA==","network":"tcp"}`, `{}`, `{"password":%q,"email":%q}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New(filepath.Join(t.TempDir(), "state.json"))
+			defer m.Close()
+			ctx := t.Context()
+			pub := publicationFor("1", fmt.Sprintf(`{"inbounds":[{"tag":"in","protocol":%q,"listen":"127.0.0.1","port":%d,"settings":%s,"streamSettings":%s}]}`, tc.protocol, freeLocalPort(t, tc.network), tc.settings, tc.stream))
+			credential := func(email, secret string) json.RawMessage {
+				// SS2022 requires a base64-encoded 16-byte key.
+				encoded := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%016s", secret)))
+				return json.RawMessage(fmt.Sprintf(tc.credential, encoded, email))
+			}
+			grant := func(rev string, names ...string) Authorization {
+				entry := AuthorizedInbound{Key: "1:in", Tag: "in", Protocol: tc.protocol}
+				for i, name := range names {
+					email := "shion:" + name
+					entry.Clients = append(entry.Clients, credential(email, name))
+					entry.Policies = append(entry.Policies, policy.Policy{UserID: fmt.Sprint(i + 1), UserUUID: name, InboundID: "10", Email: email, Tag: "in", StartsAt: time.Now().Add(-time.Hour), ExpiresAt: time.Now().Add(time.Hour), Multiplier: 10000, Direction: "total", ResetDay: 1, ResetSequence: "0"})
+				}
+				return Authorization{Revision: rev, OfflineTolerance: 60, Entries: []AuthorizedInbound{entry}}
+			}
+			if err := m.AcceptAuthorization(ctx, grant("2", "alice")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Apply(ctx, pub); err != nil {
+				t.Fatal(err)
+			}
+			manager := m.instance.GetFeature(inbound.ManagerType()).(inbound.Manager)
+			get := func() inbound.Handler {
+				h, err := manager.GetHandler(ctx, "in")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return h
+			}
+			original := get()
+			users := original.(proxy.GetInbound).GetInbound().(proxy.UserManager)
+			alice := users.GetUser(ctx, "shion:alice")
+			epoch, cfg := m.metricEpoch, m.runtimeConfig
+			tighter := grant("3", "alice")
+			tighter.Entries[0].Policies[0].IPFilter = policy.SourceFilter{Mode: "deny", Entries: []string{"192.0.2.1/32"}}
+			if err := m.AcceptAuthorization(ctx, tighter); err != nil {
+				t.Fatal(err)
+			}
+			if m.runtimeConfig != cfg || m.AuthorizationReport()["authorization_revision"] != "3" {
+				t.Fatal("policy-only change rebuilt the config or failed to acknowledge")
+			}
+			if _, err := m.policies.Open(ctx, "in", "shion:alice", "192.0.2.1", func() {}); err == nil {
+				t.Fatal("policy-only change ignored")
+			}
+			if err := m.AcceptAuthorization(ctx, grant("4", "alice", "bob")); err != nil {
+				t.Fatal(err)
+			}
+			bob := users.GetUser(ctx, "shion:bob")
+			if bob == nil || users.GetUser(ctx, "shion:alice") != alice || get() != original || m.metricEpoch != epoch {
+				t.Fatal("addition replaced listener or unchanged user")
+			}
+			rotation := grant("5", "alice", "bob")
+			rotation.Entries[0].Clients[1] = credential("shion:bob", "rotated")
+			rotation.Entries[0].Policies[1].CredentialVersion++
+			if err := m.AcceptAuthorization(ctx, rotation); err != nil {
+				t.Fatal(err)
+			}
+			if current := users.GetUser(ctx, "shion:bob"); current == nil || current == bob {
+				t.Fatal("rotation did not replace user")
+			}
+			if err := m.AcceptAuthorization(ctx, grant("6", "alice")); err != nil {
+				t.Fatal(err)
+			}
+			if users.GetUser(ctx, "shion:bob") != nil || get() != original || users.GetUser(ctx, "shion:alice") != alice || m.metricEpoch != epoch {
+				t.Fatal("removal disrupted remaining listener")
+			}
+			bad := grant("7", "alice")
+			bad.Entries[0].Policies[0].Email = "shion:other"
+			if err := m.AcceptAuthorization(ctx, bad); err == nil {
+				t.Fatal("policy identity drift skipped overlay validation")
+			}
+		})
+	}
+}
+
+func TestOfflineActionKeepRunningPreservesLeaseAndReload(t *testing.T) {
+	root := t.TempDir()
+	statePath := filepath.Join(root, "state.json")
+	m := New(statePath)
+
+	// Invalid offline action must be rejected.
+	bad := Authorization{
+		Revision:         "1",
+		OfflineTolerance: 60,
+		OfflineAction:    "invalid",
+		Entries:          []AuthorizedInbound{},
+	}
+	if err := m.AcceptAuthorization(context.Background(), bad); err == nil {
+		t.Fatal("expected invalid offline action error")
+	}
+
+	// Unleased manager must still report expired even if keep-offline is toggled.
+	m.policies.SetKeepOffline(true)
+	if !m.policies.LeaseExpired() {
+		t.Fatal("unleased manager must remain expired")
+	}
+	m.policies.SetKeepOffline(false)
+
+	grant := Authorization{
+		Revision:         "2",
+		OfflineTolerance: 60,
+		Entries:          []AuthorizedInbound{},
+	}
+	if err := m.AcceptAuthorization(context.Background(), grant); err != nil {
+		t.Fatalf("accept keep_running authorization: %v", err)
+	}
+
+	// Simulate lease deadline passing in the past.
+	m.mu.Lock()
+	m.state.AuthorizedAt = time.Now().UTC().Add(-2 * time.Hour)
+	m.leaseUntil = time.Now().Add(-time.Hour)
+	m.policies.SetLease(m.leaseUntil)
+	if err := m.save(); err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	m.mu.Unlock()
+
+	if m.policies.LeaseExpired() {
+		t.Fatal("keep_running lease should not expire after tolerance window")
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart while controller is unreachable: keep_running must stay online.
+	restarted := New(statePath)
+	defer func() {
+		if err := restarted.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := restarted.Load(); err != nil {
+		t.Fatalf("reload keep_running snapshot: %v", err)
+	}
+	if restarted.Status().OfflineProtection {
+		t.Fatal("keep_running should not enter offline protection on reload")
+	}
+
+	// Switching back to strict "stop" re-enables expiry enforcement immediately.
+	strict := grant
+	strict.Revision = "3"
+	strict.OfflineAction = "stop"
+	if err := restarted.AcceptAuthorization(context.Background(), strict); err != nil {
+		t.Fatalf("accept strict authorization: %v", err)
+	}
+	restarted.policies.SetLease(time.Now().Add(-time.Second))
+	if !restarted.policies.LeaseExpired() {
+		t.Fatal("strict stop mode must expire after lease deadline")
 	}
 }

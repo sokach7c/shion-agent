@@ -102,6 +102,26 @@ func (e *Manager) applyConfig(ctx context.Context, candidate *conf.Config, pb *c
 	if len(keptIn) == len(previous.InboundConfigs) && len(keptIn) == len(candidate.InboundConfigs) && len(keptOut) == len(previous.OutboundConfigs) && len(keptOut) == len(candidate.OutboundConfigs) {
 		return "noop", nil
 	}
+	oldByTag := make(map[string]conf.InboundDetourConfig, len(previous.InboundConfigs))
+	for _, inbound := range previous.InboundConfigs {
+		oldByTag[inbound.Tag] = inbound
+	}
+	for i, inbound := range candidate.InboundConfigs {
+		old, exists := oldByTag[inbound.Tag]
+		if !exists || keptIn[inbound.Tag] || !onlyUsersChanged(old, inbound) {
+			continue
+		}
+		updated, err := e.updateUsers(ctx, old, inbound, pb.Inbound[i])
+		if err != nil {
+			return "", logging.Stage("update_inbound_users", err)
+		}
+		if updated {
+			keptIn[inbound.Tag] = true
+		}
+	}
+	if len(keptIn) == len(previous.InboundConfigs) && len(keptIn) == len(candidate.InboundConfigs) && len(keptOut) == len(previous.OutboundConfigs) && len(keptOut) == len(candidate.OutboundConfigs) {
+		return "hot_update", nil
+	}
 	e.resetMetricEpoch()
 	for _, inbound := range previous.InboundConfigs {
 		if !keptIn[inbound.Tag] {

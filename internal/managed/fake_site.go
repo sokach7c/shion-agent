@@ -42,17 +42,19 @@ type fakeSnapshot struct {
 	broken  bool
 }
 type FakeSite struct {
-	root       string
-	mu         sync.RWMutex
-	state      fakeState
-	server     *http.Server
-	directory  *os.Root
-	tlsCurrent atomic.Pointer[websiteTLS]
-	snap       atomic.Pointer[fakeSnapshot]
-	instanceID string
-	dir        string
-	origin     string
-	broken     bool
+	retryCancel context.CancelFunc
+	retryDone   chan struct{}
+	root        string
+	mu          sync.RWMutex
+	state       fakeState
+	server      *http.Server
+	directory   *os.Root
+	tlsCurrent  atomic.Pointer[websiteTLS]
+	snap        atomic.Pointer[fakeSnapshot]
+	instanceID  string
+	dir         string
+	origin      string
+	broken      bool
 }
 type fakeRequest struct {
 	Access     fakeAccess `json:"access"`
@@ -162,16 +164,57 @@ func (f *FakeSite) open() error {
 		return err
 	}
 	if f.state.Enabled {
-		return f.start()
+		if err := f.start(); err != nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			f.retryCancel = cancel
+			f.retryDone = make(chan struct{})
+			go f.retryStartup(ctx, f.retryDone)
+			return err
+		}
 	}
 	return nil
 }
+
+func (f *FakeSite) retryStartup(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	for _, delay := range []time.Duration{1, 2, 4, 8, 16, 30} {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay * time.Second):
+		}
+		f.mu.Lock()
+		if ctx.Err() != nil || f.broken || !f.state.Enabled || f.server != nil {
+			f.mu.Unlock()
+			return
+		}
+		err := f.start()
+		f.publishSnapshot()
+		f.mu.Unlock()
+		if err == nil {
+			return
+		}
+		slog.Warn("Website startup retry failed", "instance_id", f.instanceID, "cause", logging.Cause(err))
+	}
+}
+
 func (f *FakeSite) Close() {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	done := f.retryDone
 	f.stop()
+	f.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+func (f *FakeSite) cancelStartup() {
+	if f.retryCancel != nil {
+		f.retryCancel()
+		f.retryCancel = nil
+	}
 }
 func (f *FakeSite) stop() {
+	f.cancelStartup()
 	f.tlsCurrent.Store(nil)
 	if f.server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -312,6 +355,7 @@ func (f *FakeSite) operation(ctx context.Context, q fakeRequest, checkSiteSlot f
 		}
 	}
 	var err error
+	f.cancelStartup()
 	result := f.result("unknown")
 	old := f.state
 	switch q.Action {

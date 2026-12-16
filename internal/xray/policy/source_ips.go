@@ -2,11 +2,14 @@ package policy
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"maps"
 	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	coregeo "github.com/xtls/xray-core/common/geodata"
 )
@@ -120,15 +123,13 @@ func compileSourceFilter(f SourceFilter, categories, previous map[string]*source
 	return compiled
 }
 
-func (f compiledSourceFilter) check(source string) error {
+func (f compiledSourceFilter) check(addr netip.Addr) error {
 	if f.mode == "" || f.mode == "off" {
 		return nil
 	}
-	addr, err := netip.ParseAddr(source)
-	if err != nil {
+	if !addr.IsValid() {
 		return fmt.Errorf("source IP unavailable")
 	}
-	addr = addr.Unmap()
 	match := slices.ContainsFunc(f.prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(addr) })
 	for _, category := range f.geoCategories {
 		if category.matcher == nil {
@@ -142,6 +143,123 @@ func (f compiledSourceFilter) check(source string) error {
 	return nil
 }
 
+// Historical bindings survive a disabled limit. Only the lexicographically
+// first N addresses are active, matching SQLite's ORDER BY on canonical text.
+func (a *account) resizeBindings(p Policy) {
+	if p.UserID != a.policy.UserID {
+		a.boundIPs, a.standbyIPs = nil, nil
+		return
+	}
+	if p.IPLimit == 0 || p.IPLimit == a.policy.IPLimit {
+		return
+	}
+	if int64(len(a.boundIPs)) > p.IPLimit {
+		ordered := slices.Sorted(maps.Keys(a.boundIPs))
+		a.standbyIPs = append(ordered[p.IPLimit:], a.standbyIPs...)
+		active := make(map[string]struct{}, p.IPLimit)
+		for _, ip := range ordered[:p.IPLimit] {
+			active[ip] = struct{}{}
+		}
+		a.boundIPs = active
+	}
+	a.promoteBindings(p.IPLimit)
+}
+
+func (a *account) promoteBindings(limit int64) {
+	for len(a.standbyIPs) > 0 && int64(len(a.boundIPs)) < limit {
+		a.boundIPs[a.standbyIPs[0]] = struct{}{}
+		a.standbyIPs = a.standbyIPs[1:]
+	}
+}
+
+func (a *account) releaseBinding(address string) {
+	if _, active := a.boundIPs[address]; active {
+		delete(a.boundIPs, address)
+		a.promoteBindings(a.policy.IPLimit)
+	} else if i, ok := slices.BinarySearch(a.standbyIPs, address); ok {
+		a.standbyIPs = slices.Delete(a.standbyIPs, i, i+1)
+	}
+	if a.policy.IPLimit > 0 {
+		for s := range a.sessions {
+			if s.source.String() == address {
+				s.cancel()
+			}
+		}
+	}
+}
+
+type sourceBindings struct {
+	active  map[string]struct{}
+	standby []string
+}
+
+func readBindings(ctx context.Context, conn *sql.Conn, p Policy) (sourceBindings, error) {
+	rows, err := conn.QueryContext(ctx, "SELECT address FROM source_ips WHERE user_id=? AND inbound_id=? ORDER BY address", p.UserID, p.InboundID)
+	if err != nil {
+		return sourceBindings{}, err
+	}
+	defer rows.Close()
+	result := sourceBindings{active: map[string]struct{}{}}
+	for rows.Next() {
+		var address string
+		if err := rows.Scan(&address); err != nil {
+			return sourceBindings{}, err
+		}
+		if int64(len(result.active)) < p.IPLimit {
+			result.active[address] = struct{}{}
+		} else {
+			result.standby = append(result.standby, address)
+		}
+	}
+	return result, rows.Err()
+}
+
+func (a *account) recheckIPs(p Policy) bool {
+	return p.IPLimit > 0 && (a.policy.IPLimit == 0 || p.IPLimit < a.policy.IPLimit || a.policy.UserID != p.UserID)
+}
+
+// Called with m.mu held. Only cold accounts with live sessions require I/O.
+// Re-evaluate the whole set after acquiring the single connection ahead of m.mu.
+// Stage all reads before publishing any part of the authorization.
+func (m *PolicyManager) pendingBindings(policies []Policy) (map[*account]sourceBindings, error) {
+	var conn *sql.Conn
+	var staged map[*account]sourceBindings
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for i := 0; i < len(policies); i++ {
+		p := policies[i]
+		a := m.accounts[key(p.UserUUID, p.InboundID)]
+		if a == nil || !a.recheckIPs(p) {
+			continue
+		}
+		a.mu.Lock()
+		needsLoad := (a.boundIPs == nil || a.policy.UserID != p.UserID) && len(a.sessions) > 0
+		a.mu.Unlock()
+		if !needsLoad {
+			continue
+		}
+		if conn == nil {
+			m.mu.Unlock()
+			var err error
+			conn, err = m.store.db.Conn(ctx)
+			m.mu.Lock()
+			if err != nil {
+				return nil, err
+			}
+			defer conn.Close()
+			staged = make(map[*account]sourceBindings)
+			i = -1
+			continue
+		}
+		bindings, err := readBindings(ctx, conn, p)
+		if err != nil {
+			return nil, err
+		}
+		staged[a] = bindings
+	}
+	return staged, nil
+}
+
 // The ledger has one connection. Keep it until the committed binding is visible
 // in memory, so a concurrent release cannot invalidate the cache too early.
 func (s *Session) bindSource(p Policy, address string, revision uint64) error {
@@ -153,59 +271,75 @@ func (s *Session) bindSource(p Policy, address string, revision uint64) error {
 	defer conn.Close()
 	m.mu.RLock()
 	a.mu.Lock()
+	load := a.boundIPs == nil
+	a.mu.Unlock()
+	m.mu.RUnlock()
+	var loaded sourceBindings
+	if load {
+		loaded, err = readBindings(s.ctx, conn, p)
+		if err != nil {
+			return err
+		}
+	}
+	m.mu.RLock()
+	a.mu.Lock()
 	valid := revision == m.revision
-	bound := a.boundIPs
+	if valid && load {
+		a.boundIPs, a.standbyIPs = loaded.active, loaded.standby
+	}
+	_, exists := a.boundIPs[address]
+	full := int64(len(a.boundIPs)) >= p.IPLimit
 	a.mu.Unlock()
 	m.mu.RUnlock()
 	if !valid {
 		return fmt.Errorf("authorization changed")
 	}
-	load := bound == nil
-	if load {
-		rows, err := conn.QueryContext(s.ctx, "SELECT address FROM source_ips WHERE user_id=? AND inbound_id=?", p.UserID, p.InboundID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		bound = map[string]struct{}{}
-		for rows.Next() {
-			var ip string
-			if err := rows.Scan(&ip); err != nil {
-				return err
-			}
-			bound[ip] = struct{}{}
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	if exists {
+		return nil
 	}
-	if _, ok := bound[address]; !ok {
-		result, err := conn.ExecContext(s.ctx, `INSERT OR IGNORE INTO source_ips(user_id,inbound_id,address)
+	if full {
+		return fmt.Errorf("source IP limit reached")
+	}
+	result, err := conn.ExecContext(s.ctx, `INSERT OR IGNORE INTO source_ips(user_id,inbound_id,address)
  SELECT ?,?,? WHERE (SELECT count(*) FROM source_ips WHERE user_id=? AND inbound_id=?) < ?`, p.UserID, p.InboundID, address, p.UserID, p.InboundID, p.IPLimit)
-		if err != nil {
-			return err
-		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return fmt.Errorf("source IP limit reached")
-		}
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("source IP limit reached")
 	}
 	m.mu.RLock()
+	a.mu.Lock()
+	defer m.mu.RUnlock()
+	defer a.mu.Unlock()
 	if revision == m.revision {
-		a.mu.Lock()
-		if load {
-			a.boundIPs = bound
-		}
-		// A release can have invalidated a previously loaded map during the insert.
-		if a.boundIPs != nil {
-			a.boundIPs[address] = struct{}{}
-		}
-		a.mu.Unlock()
+		a.boundIPs[address] = struct{}{}
+		return nil
 	}
-	m.mu.RUnlock()
+	if !a.active || a.policy.IPLimit == 0 {
+		a.boundIPs, a.standbyIPs = nil, nil
+		return nil
+	}
+	// The insertion committed before the new revision became visible. The
+	// opening session may already be cancelled; reconciliation must still run.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bindings, err := readBindings(ctx, conn, a.policy)
+	if err != nil {
+		a.boundIPs, a.standbyIPs = nil, nil
+		a.revoke()
+		return err
+	}
+	a.boundIPs, a.standbyIPs = bindings.active, bindings.standby
+	for session := range a.sessions {
+		if _, ok := a.boundIPs[session.source.String()]; !ok {
+			session.cancel()
+		}
+	}
 	return nil
 }
 
@@ -223,13 +357,22 @@ func (m *PolicyManager) SourceBindings(ctx context.Context, q SourceRequest) (ma
 	}
 	db := m.store.db
 	if q.Action == "release" && len(q.Binding) == 32 {
-		_, err := db.ExecContext(ctx, "DELETE FROM source_ips WHERE user_id=? AND inbound_id=? AND binding=?", q.UserID, q.InboundID, q.Binding)
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		var released string
+		err = conn.QueryRowContext(ctx, "DELETE FROM source_ips WHERE user_id=? AND inbound_id=? AND binding=? RETURNING address", q.UserID, q.InboundID, q.Binding).Scan(&released)
+		if err == sql.ErrNoRows {
+			return map[string]any{"status": "confirmed", "binding": q.Binding}, nil
+		}
 		if err == nil {
 			m.mu.RLock()
 			for _, a := range m.lookup {
 				if a.policy.UserID == q.UserID && a.policy.InboundID == q.InboundID {
 					a.mu.Lock()
-					a.boundIPs = nil
+					a.releaseBinding(released)
 					a.mu.Unlock()
 				}
 			}

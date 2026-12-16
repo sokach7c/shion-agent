@@ -317,14 +317,14 @@ func (s *ledgerStore) commit(b batch) error {
 		return logging.Stage("begin_transaction", err)
 	}
 	defer tx.Rollback()
-	if b.Traffic != nil {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM traffic_days"); err != nil {
+	for _, day := range b.RemovedDays {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM traffic_days WHERE day = ?", day); err != nil {
 			return err
 		}
-		for day, count := range b.Traffic {
-			if _, err = tx.ExecContext(ctx, "INSERT INTO traffic_days(day,rx,tx) VALUES (?,?,?)", day, count.Rx, count.Tx); err != nil {
-				return err
-			}
+	}
+	for day, count := range b.Traffic {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO traffic_days(day,rx,tx) VALUES (?,?,?) ON CONFLICT(day) DO UPDATE SET rx=excluded.rx, tx=excluded.tx", day, count.Rx, count.Tx); err != nil {
+			return err
 		}
 	}
 	if err = writeAccounts(ctx, tx, b); err != nil {

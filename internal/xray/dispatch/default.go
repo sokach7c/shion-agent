@@ -151,7 +151,6 @@ func (d *Dispatcher) getLink(ctx context.Context) (*transport.Link, *transport.L
 	sessionInbound := session.InboundFromContext(ctx)
 	var user *protocol.MemoryUser
 	if sessionInbound != nil {
-		sessionInbound.CanSpliceCopy = 3
 		user = sessionInbound.User
 	}
 
@@ -290,7 +289,7 @@ func (d *Dispatcher) DispatchLink(ctx context.Context, destination net.Destinati
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
-	// snapshotInboundIdentity disables Vision raw-connection splice (value 3).
+	// snapshotInboundIdentity disables Vision splice for billed accounts.
 	// Both dispatch paths must retain the policy reader/writer for accounting,
 	// rate limiting and revocation, including Vision's direct-copy phase.
 	ctx, ob, content := prepareDispatch(ctx, destination)
@@ -469,7 +468,13 @@ func policySource(inbound *session.Inbound) string {
 // Freeze both the inbound and user before asynchronously routing this session.
 func snapshotInboundIdentity(ctx context.Context) context.Context {
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
-		inbound.CanSpliceCopy = 3
+		if inbound.User != nil && inbound.User.Email != limiter.RouteIdentity && limiter.ManagedIdentity(inbound.User.Email) {
+			inbound.CanSpliceCopy = 3
+		}
+		// Vision updates this shared state from 2 to 1 after its handshake.
+		if inbound.CanSpliceCopy != 3 && inbound.Conn != nil {
+			return ctx
+		}
 		copy := *inbound
 		if inbound.User != nil {
 			user := *inbound.User

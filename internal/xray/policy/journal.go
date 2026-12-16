@@ -12,8 +12,9 @@ import (
 )
 
 type batch struct {
-	Traffic TrafficDays
-	Records map[string]Usage
+	RemovedDays []int64
+	Traffic     TrafficDays
+	Records     map[string]Usage
 }
 
 func (m *PolicyManager) runWriter() {
@@ -77,6 +78,13 @@ func (m *PolicyManager) flush() error {
 	changed := make(map[string]Usage)
 	now := time.Now().UTC()
 	trafficAllowed := m.allowClientTraffic()
+	if !trafficAllowed {
+		m.passthroughMu.Lock()
+		for s := range m.passthrough {
+			s.cancel()
+		}
+		m.passthroughMu.Unlock()
+	}
 	for k, a := range accounts {
 		a.mu.Lock()
 		if a.active {
@@ -103,7 +111,21 @@ func (m *PolicyManager) flush() error {
 	if len(changed) == 0 && traffic == nil {
 		return nil
 	}
-	if err := m.store.commit(batch{Traffic: traffic, Records: changed}); err != nil {
+	changes := batch{Records: changed}
+	if traffic != nil {
+		changes.Traffic = TrafficDays{}
+		for day := range m.durableTraffic {
+			if _, kept := traffic[day]; !kept {
+				changes.RemovedDays = append(changes.RemovedDays, day)
+			}
+		}
+		for day, count := range traffic {
+			if old, ok := m.durableTraffic[day]; !ok || old != count {
+				changes.Traffic[day] = count
+			}
+		}
+	}
+	if err := m.store.commit(changes); err != nil {
 		return err
 	}
 	for identity, committed := range changed {

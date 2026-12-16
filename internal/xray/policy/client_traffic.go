@@ -8,12 +8,13 @@ import (
 	"math/big"
 	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/sokach7c/shion-agent/internal/systeminfo"
 )
 
 // Keep UTC days so changing the reset day can reselect the current cycle.
@@ -55,35 +56,28 @@ type clientTraffic struct {
 	counters    map[string][2]uint64 // last interface rx/tx readings
 	read        func() (map[string][2]uint64, error)
 	sampleError bool
+	failures    int
 }
 
-// interfaceCounters reads cumulative rx/tx bytes of physical interfaces,
-// skipping loopback and virtual devices (bridges, tunnels, veth, WARP).
 func interfaceCounters() (map[string][2]uint64, error) {
 	raw, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
 		return nil, err
 	}
-	interfaces, err := net.Interfaces()
+	selected, err := systeminfo.TrafficInterfaces()
 	if err != nil {
 		return nil, err
 	}
-	physical := map[string]bool{}
-	for _, iface := range interfaces {
-		if iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join("/sys/devices/virtual/net", iface.Name)); err == nil {
-			continue
-		}
-		physical[iface.Name] = true
-	}
+	return selectCounters(raw, selected), nil
+}
+
+func selectCounters(raw []byte, selected map[string]net.Interface) map[string][2]uint64 {
 	out := map[string][2]uint64{}
 	for _, line := range strings.Split(string(raw), "\n") {
 		name, rest, ok := strings.Cut(line, ":")
 		name = strings.TrimSpace(name)
 		fields := strings.Fields(rest)
-		if !ok || !physical[name] || len(fields) < 16 {
+		if _, found := selected[name]; !ok || !found || len(fields) < 16 {
 			continue
 		}
 		rx, e1 := strconv.ParseUint(fields[0], 10, 64)
@@ -92,7 +86,11 @@ func interfaceCounters() (map[string][2]uint64, error) {
 			out[name] = [2]uint64{rx, tx}
 		}
 	}
-	return out, nil
+	// Incomplete /proc read: retain the entire baseline until the next sample.
+	if len(out) != len(selected) {
+		return nil
+	}
+	return out
 }
 
 // sample adds interface traffic since the previous reading. The first reading of
@@ -110,19 +108,22 @@ func (t *clientTraffic) sample(now time.Time) {
 	defer t.mu.Unlock()
 	defer t.publishLocked(now)
 	failed := err != nil || len(counters) == 0
+	for day := range t.days {
+		if day > now.Unix()/86400 {
+			failed = true
+			break
+		}
+	}
 	if failed && !t.sampleError {
 		slog.Warn("Interface traffic sample unavailable", "event", "billing.sample")
 	}
 	t.sampleError = failed
-	if t.sampleError {
+	if failed {
+		// Report the first failure, retain the last counters, and tolerate one tick.
+		t.failures++
 		return
 	}
-	for day := range t.days {
-		if day > now.Unix()/86400 {
-			t.sampleError = true
-			return
-		}
-	}
+	t.failures = 0
 	previous := t.counters
 	t.counters = counters
 	if t.policy.ResetDay == 0 || previous == nil {
@@ -191,9 +192,14 @@ func (m *PolicyManager) SetClientTraffic(p ClientTrafficPolicy) {
 	defer m.traffic.mu.Unlock()
 	now := time.Now()
 	today := now.Unix() / 86400
+	// A backward clock step must not widen the retained window during a policy refresh.
+	newest := today
+	for day := range m.traffic.days {
+		newest = max(newest, day)
+	}
 	m.traffic.addLocked(now, 0, 0)
 	for day, baseline := range p.BaselineDays {
-		if day > today || day <= today-31 {
+		if day > today || day <= newest-31 {
 			continue
 		}
 		local := m.traffic.days[day]
@@ -220,7 +226,10 @@ func (m *PolicyManager) allowClientTraffic() bool {
 // The sampler refreshes the UTC cycle even on days with no traffic.
 func (t *clientTraffic) publishLocked(now time.Time) {
 	d := &trafficDecision{day: now.Unix() / 86400, enabled: t.policy.Percent != 0}
-	d.allowed = !d.enabled || !t.sampleError && t.withinLimit(now.UTC())
+	d.allowed = !d.enabled || t.failures < 2 && t.withinLimit(now.UTC())
+	if previous := t.decision.Load(); t.sampleError && previous != nil && previous.enabled && !previous.allowed && d.enabled {
+		d.allowed = false
+	}
 	if !d.allowed && !t.sampleError {
 		d.resetTomorrow = nextMonthly(now.UTC(), t.policy.ResetDay).Unix()/86400 == d.day+1
 	}

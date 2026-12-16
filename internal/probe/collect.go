@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sokach7c/shion-agent/internal/logging"
+	"github.com/sokach7c/shion-agent/internal/systeminfo"
 	"golang.org/x/sys/unix"
 )
 
@@ -161,20 +161,10 @@ func (s *sampler) collect(ctx context.Context, group string, targets []Target) S
 		}
 		out.Values["system.processes"] = []Point{good(integer(n), nil)}
 	case "network":
-		interfaces, e := net.Interfaces()
+		selected, e := systeminfo.TrafficInterfaces()
 		if e != nil {
 			logging.Failure("probe.source."+group, "cause", logging.Cause(e))
 			return fail("read_failed")
-		}
-		selected := map[string]net.Interface{}
-		for _, iface := range interfaces {
-			if iface.Flags&net.FlagLoopback != 0 {
-				continue
-			}
-			if _, err := os.Stat(filepath.Join("/sys/devices/virtual/net", iface.Name)); err == nil {
-				continue
-			}
-			selected[iface.Name] = iface
 		}
 		for name := range s.interfaces {
 			if _, ok := selected[name]; !ok {
@@ -201,7 +191,9 @@ func (s *sampler) collect(ctx context.Context, group string, targets []Target) S
 			identityErr := unix.Stat(filepath.Join("/sys/class/net", name), &identity)
 			fingerprint := fmt.Sprintf("%d:%d:%d", identity.Ino, identity.Ctim.Sec, identity.Ctim.Nsec)
 			if identityErr != nil {
-				fingerprint = uuid()
+				// In restricted containers sysfs can be unreadable. The interface index
+				// and sampler lifetime still fence the counter epoch.
+				fingerprint = "sysfs-unavailable"
 			}
 			if s.indexes[name] != iface.Index || s.interfaces[name] == "" || s.identities[name] != fingerprint {
 				s.identities[name] = fingerprint

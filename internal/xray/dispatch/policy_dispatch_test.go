@@ -91,7 +91,7 @@ func managedPolicies(t *testing.T) (*limiter.PolicyManager, limiter.Policy) {
 	pm := limiter.New(filepath.Join(t.TempDir(), "usage.db"))
 	t.Cleanup(func() { pm.Stop() })
 	now := time.Now().UTC()
-	p := limiter.Policy{UserID: "1", UserUUID: "alice", InboundID: "2", Tag: "managed-in", Email: "shion:alice", CredentialVersion: 1, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000, BillingFactor: 1, Direction: "total", ResetDay: 1, ResetSequence: "0"}
+	p := limiter.Policy{UserID: "1", UserUUID: "alice", InboundID: "2", Tag: "managed-in", Email: "shion:alice", CredentialVersion: 1, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000, Direction: "total", ResetDay: 1, ResetSequence: "0"}
 	if err := pm.ApplyAuthorization([]limiter.Policy{p}, []limiter.InboundGuard{{Tag: p.Tag}}); err != nil {
 		t.Fatal(err)
 	}
@@ -231,5 +231,16 @@ func TestRoutedDispatchRecordsRejectedAccessLog(t *testing.T) {
 	}
 	if !foundAccess {
 		t.Fatal("rejected AccessMessage was not recorded")
+	}
+}
+
+func TestPassthroughPreservesSplice(t *testing.T) {
+	for _, email := range []string{limiter.RouteIdentity, "unmanaged"} {
+		inbound := &session.Inbound{User: &protocol.MemoryUser{Email: email}, CanSpliceCopy: 2, Conn: peerConn{}}
+		ctx := snapshotInboundIdentity(session.ContextWithInbound(t.Context(), inbound))
+		inbound.CanSpliceCopy = 1
+		if session.InboundFromContext(ctx).CanSpliceCopy != 1 {
+			t.Fatal("splice disabled for passthrough")
+		}
 	}
 }

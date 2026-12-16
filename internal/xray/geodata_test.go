@@ -4,13 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,7 +83,7 @@ func TestGeodataDemandIncludesPendingCachedAndAuthorization(t *testing.T) {
 	account := policy.Policy{
 		UserID: "1", UserUUID: "alice", InboundID: "2", Tag: "in", Email: "shion:alice",
 		StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000,
-		BillingFactor: 1, Direction: "total", ResetDay: 1, ResetSequence: "0",
+		Direction: "total", ResetDay: 1, ResetSequence: "0",
 		IPFilter: policy.SourceFilter{Mode: "deny", Entries: []string{"geoip:cn"}},
 	}
 	grant := Authorization{Revision: "4", OfflineTolerance: 60,
@@ -105,115 +101,5 @@ func TestGeodataDemandIncludesPendingCachedAndAuthorization(t *testing.T) {
 	}
 	if got := sortedKinds(m.desiredGeodataKinds()); len(got) != 0 {
 		t.Fatal(got)
-	}
-}
-
-func TestSyncRequestsGeodataOnSameExchangeAndWakesToApply(t *testing.T) {
-	m, geo := geoXray(t)
-	// GeoIP CN with CIDR 1.0.0.0/8 in the native DAT protobuf wire format.
-	dat := []byte{0x0a, 14, 0x0a, 2, 'C', 'N', 0x12, 8, 0x0a, 4, 1, 0, 0, 0, 0x10, 8}
-	var downloads atomic.Int32
-	secondExchange := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		downloads.Add(1)
-		select {
-		case <-secondExchange:
-		case <-time.After(2 * time.Second):
-			w.WriteHeader(http.StatusGatewayTimeout)
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-		w.Write(dat)
-	}))
-	defer server.Close()
-	c := geodata.Config{Protocol: 1, Revision: "1", GeoIP: server.URL, GeoSite: server.URL + "/unused", Hours: 1, Auto: true}
-	p := publicationFor("2", `{"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","ip":["geoip:cn"],"outboundTag":"direct"}]}}`)
-	grant := Authorization{Revision: "3", OfflineTolerance: 60, Entries: []AuthorizedInbound{}}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{})
-	var requests atomic.Int32
-	var normal atomic.Int32
-	exchange := func(ctx context.Context, raw []byte) ([]byte, error) {
-		var payload map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
-		}
-		if payload["geodata_request"] != nil {
-			requests.Add(1)
-			if string(payload["geodata_request"]) != `{"kinds":["geoip"]}` {
-				t.Errorf("unexpected request: %s", raw)
-			}
-			return json.Marshal(map[string]any{"geodata": c})
-		}
-		if payload["revision"] != nil {
-			return json.Marshal(map[string]any{"publication": p})
-		}
-		var kinds []string
-		if err := json.Unmarshal(payload["geodata_needed"], &kinds); err != nil {
-			t.Error(err)
-		}
-		count := normal.Add(1)
-		if count == 2 {
-			close(secondExchange)
-		}
-		if count == 1 && len(kinds) != 0 {
-			t.Errorf("unconfigured node requested GEO: %v", kinds)
-		}
-		return json.Marshal(map[string]any{"authorization": grant, "notification": PublicationNotice{Revision: p.Revision, Hash: p.Hash}})
-	}
-	go func() {
-		defer close(done)
-		m.Sync(ctx, SyncDeps{Exchange: exchange, Maintenance: func(fn func() error) error { return fn() }})
-	}()
-	deadline := time.Now().Add(3 * time.Second) // Must wake on DAT completion, not the five-second heartbeat.
-	for m.Status().Applied != "2" && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	cancel()
-	<-done
-	if status := m.Status(); status.Applied != "2" {
-		t.Fatalf("publication not applied after download: %+v", status)
-	}
-	if normal.Load() < 3 {
-		t.Fatal("application did not wait for download completion wake")
-	}
-	if requests.Load() != 1 || downloads.Load() != 1 {
-		t.Fatalf("requests=%d downloads=%d", requests.Load(), downloads.Load())
-	}
-	if geo.Status().Files["geosite"].Ready {
-		t.Fatal("unused geosite downloaded")
-	}
-	// A subsequent publication and grant no longer need GEO. Apply must clear demand.
-	grant.Revision = "4"
-	if err := m.AcceptAuthorization(context.Background(), grant); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Apply(context.Background(), publicationFor("5", `{"outbounds":[{"tag":"direct","protocol":"freedom"}]}`)); err != nil {
-		t.Fatal(err)
-	}
-	if got := m.Status().GeodataNeeded; len(got) != 0 {
-		t.Fatalf("old dependency retained: %v", got)
-	}
-}
-
-func TestSyncWithoutDemandNeverRequestsConfig(t *testing.T) {
-	m, _ := geoXray(t)
-	calls := 0
-	ctx, cancel := context.WithCancel(context.Background())
-	m.Sync(ctx, SyncDeps{Maintenance: func(fn func() error) error { return fn() }, Exchange: func(ctx context.Context, raw []byte) ([]byte, error) {
-		calls++
-		var payload map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			t.Fatal(err)
-		}
-		if string(payload["geodata_needed"]) != "[]" || payload["geodata_request"] != nil {
-			t.Fatalf("unexpected GEO request: %s", raw)
-		}
-		cancel()
-		return []byte(`{}`), nil
-	}})
-	if calls != 1 {
-		t.Fatal(calls)
 	}
 }

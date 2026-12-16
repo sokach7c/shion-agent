@@ -427,6 +427,28 @@ func (m *Manager) expandLease(a *Authorization) error {
 	return nil
 }
 
+// The previous overlay validated the one-to-one association between credentials
+// and policy identities. Only terms may change without rebuilding the overlay.
+func sameCredentials(previous, next []AuthorizedInbound) bool {
+	if len(previous) != len(next) {
+		return false
+	}
+	for i, entry := range next {
+		old := previous[i]
+		if old.Tag != entry.Tag || old.Protocol != entry.Protocol || old.Key != entry.Key ||
+			!bytes.Equal(old.RouteClient, entry.RouteClient) || !reflect.DeepEqual(old.Clients, entry.Clients) || len(old.Policies) != len(entry.Policies) {
+			return false
+		}
+		for j, p := range entry.Policies {
+			q := old.Policies[j]
+			if p.Tag != q.Tag || p.Email != q.Email || p.UserID != q.UserID || p.InboundID != q.InboundID || p.UserUUID != q.UserUUID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) error {
 	defer m.syncGeodataDemand()
 	if a.OfflineTolerance < 60 || a.OfflineTolerance > 604800 {
@@ -460,7 +482,10 @@ func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) erro
 		}
 	}
 	var prepared *authorizedConfig
-	if p != nil && !m.state.Stopped && (!unchanged || wasOffline || m.instance == nil || m.authorizationApplied != a.Revision) {
+	previousGrant := m.state.Authorization
+	running := p != nil && !m.state.Stopped && !wasOffline && m.instance != nil && m.runtimeConfig != nil && m.applied == p.Revision && m.fault == ""
+	policyOnly := running && previousGrant != nil && m.authorizationApplied == previousGrant.Revision && sameCredentials(previousGrant.Entries, a.Entries)
+	if p != nil && !m.state.Stopped && !policyOnly {
 		if p.buildError != nil && p.failedAuthorization == a.Revision {
 			return p.buildError
 		}
@@ -503,6 +528,7 @@ func (m *Manager) AcceptAuthorization(ctx context.Context, a Authorization) erro
 		return nil
 	}
 	if prepared == nil {
+		m.authorizationApplied = a.Revision
 		return nil
 	}
 	if err := ctx.Err(); err != nil {

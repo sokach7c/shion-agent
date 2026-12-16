@@ -3,11 +3,13 @@ package policy
 import (
 	"context"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/sokach7c/shion-agent/internal/systeminfo"
 	"github.com/xtls/xray-core/common/platform"
 )
 
@@ -341,5 +343,93 @@ func TestInboundGeoIPRetryAndMatching(t *testing.T) {
 		if s != nil {
 			s.Finish()
 		}
+	}
+}
+
+func TestContainerTrafficFallback(t *testing.T) {
+	raw := []byte("lo: 1 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0\n eth0: 11 0 0 0 0 0 0 0 22 0 0 0 0 0 0 0\n br0: 33 0 0 0 0 0 0 0 44 0 0 0 0 0 0 0")
+	interfaces := []net.Interface{{Name: "lo", Flags: net.FlagLoopback | net.FlagUp}, {Name: "eth0", Flags: net.FlagUp}, {Name: "br0"}}
+	routes := func(string) []byte {
+		return []byte("br0 00000000 00000000 0003 0 0 30 00000000\neth0 00000000 00000000 0003 0 0 10 00000000")
+	}
+	interfaces[2].Flags = net.FlagUp
+	got := selectCounters(raw, systeminfo.SelectTrafficInterfaces(interfaces, func(string) bool { return true }, routes))
+	if len(got) != 1 || got["eth0"] != [2]uint64{11, 22} {
+		t.Fatal(got)
+	}
+	interfaces[1].Flags = 0
+	got = selectCounters(raw, systeminfo.SelectTrafficInterfaces(interfaces, func(name string) bool { return name == "br0" }, routes))
+	if len(got) != 1 || got["eth0"] != [2]uint64{11, 22} {
+		t.Fatal(got)
+	}
+}
+
+func TestVirtualTrafficUplinks(t *testing.T) {
+	var interfaces []net.Interface
+	for _, name := range []string{"eth0", "eth1", "dummy0", "zt123", "sit0", "ip6tnl0", "gretap0", "lo"} {
+		interfaces = append(interfaces, net.Interface{Name: name, Flags: net.FlagUp})
+	}
+	const ipv4 = "eth0 00000000 00000000 0003 0 0 100 00000000"
+	const prefix = "00000000000000000000000000000000 00 "
+	const route = prefix + prefix + "fe800000000000000000000000000001 "
+	const ipv6 = route + "00000010 0 0 00000003 eth0\n" +
+		route + "00000001 0 0 00000000 eth0\n" +
+		route + "0000000a 0 0 00000003 eth1"
+	for _, tc := range []struct {
+		name, v4, v6 string
+		want         []string
+	}{
+		{"IPv4", ipv4, "", []string{"eth0"}},
+		{"IPv6 only", "", ipv6, []string{"eth1"}},
+		{"dual stack", ipv4, ipv6, []string{"eth0"}},
+		{"filtered IPv4", "dummy0 00000000 00000000 0003 0 0 1 00000000", ipv6, []string{"eth1"}},
+		{"no default", "", "", []string{"eth0", "eth1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := map[string]string{"route": tc.v4, "ipv6_route": tc.v6}
+			got := systeminfo.SelectTrafficInterfaces(interfaces, func(string) bool { return true }, func(file string) []byte {
+				return []byte(routes[file])
+			})
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for _, name := range tc.want {
+				if _, ok := got[name]; !ok {
+					t.Errorf("missing %s in %v", name, got)
+				}
+			}
+		})
+	}
+}
+
+func TestTransientSampleDoesNotDisconnectThenBreakerClosesRoutes(t *testing.T) {
+	m := testManager(t)
+	p := testPolicy()
+	if err := m.ApplyAuthorization([]Policy{p}, []InboundGuard{{Tag: p.Tag, Route: true}}); err != nil {
+		t.Fatal(err)
+	}
+	m.SetLease(time.Now().Add(time.Hour))
+	m.SetClientTraffic(ClientTrafficPolicy{ResetDay: 1, Limit: 10, Percent: 100})
+	billed := openSession(t, m, p)
+	route, err := m.Open(t.Context(), p.Tag, RouteIdentity, "192.0.2.1", func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer route.Finish()
+	m.traffic.mu.Lock()
+	m.traffic.read = func() (map[string][2]uint64, error) { return nil, os.ErrPermission }
+	m.traffic.mu.Unlock()
+	m.traffic.sample(time.Now())
+	flushUsage(t, m)
+	if route.ctx.Err() != nil || billed.ctx.Err() != nil || m.Report()["client_traffic_sample_error"] != true {
+		t.Fatal("single sampling failure disconnected traffic or was not reported")
+	}
+	m.traffic.mu.Lock()
+	m.traffic.read = func() (map[string][2]uint64, error) { return map[string][2]uint64{"test": {11, 0}}, nil }
+	m.traffic.mu.Unlock()
+	m.traffic.sample(time.Now())
+	flushUsage(t, m)
+	if route.ctx.Err() == nil || billed.ctx.Err() == nil || m.Report()["client_traffic_sample_error"] != false {
+		t.Fatal("breaker did not cover all sessions")
 	}
 }

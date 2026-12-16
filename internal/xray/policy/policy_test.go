@@ -9,7 +9,7 @@ import (
 
 func testPolicy() Policy {
 	now := time.Now().UTC()
-	return Policy{UserID: "1", UserUUID: "test-user", InboundID: "2", Tag: "managed-in", Email: "shion:test-user", CredentialVersion: 1, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000, BillingFactor: 1, Direction: "total", ResetDay: 1, ResetSequence: "0"}
+	return Policy{UserID: "1", UserUUID: "test-user", InboundID: "2", Tag: "managed-in", Email: "shion:test-user", CredentialVersion: 1, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), Multiplier: 10000, Direction: "total", ResetDay: 1, ResetSequence: "0"}
 }
 func testManager(t *testing.T) *PolicyManager {
 	t.Helper()
@@ -134,7 +134,6 @@ func TestValidatePoliciesRejectsInvalidPolicies(t *testing.T) {
 		{"negative connections", func(p *Policy) { p.ConnectionLimit = -1 }},
 		{"zero multiplier", func(p *Policy) { p.Multiplier = 0 }},
 		{"large multiplier", func(p *Policy) { p.Multiplier = 100000001 }},
-		{"billing factor", func(p *Policy) { p.BillingFactor = 3 }},
 		{"direction", func(p *Policy) { p.Direction = "both" }},
 		{"reset day", func(p *Policy) { p.ResetDay = 32 }},
 		{"reset sequence", func(p *Policy) { p.ResetSequence = "invalid" }},
@@ -173,17 +172,17 @@ func TestValidatePoliciesRejectsInvalidPolicies(t *testing.T) {
 }
 func TestCumulativeBillingAcrossSmallCharges(t *testing.T) {
 	for _, tc := range []struct {
-		direction                  string
-		multiplier, factor, billed int64
+		direction          string
+		multiplier, billed int64
 	}{
-		{"total", 15000, 2, 21},
-		{"upload", 15000, 1, 4},
-		{"download", 2500, 1, 1},
+		{"total", 30000, 21},
+		{"upload", 15000, 4},
+		{"download", 2500, 1},
 	} {
 		t.Run(tc.direction, func(t *testing.T) {
 			m := testManager(t)
 			p := testPolicy()
-			p.Direction, p.Multiplier, p.BillingFactor = tc.direction, tc.multiplier, tc.factor
+			p.Direction, p.Multiplier = tc.direction, tc.multiplier
 			authorize(t, m, p)
 			s := openSession(t, m, p)
 			for range 3 {
@@ -212,6 +211,33 @@ func TestCumulativeBillingAcrossSmallCharges(t *testing.T) {
 		})
 	}
 }
+func TestLargeSpeedBurstStopsAtQuota(t *testing.T) {
+	for _, tc := range []struct {
+		factor, limit, raw, billed int64
+	}{
+		{10000, 10, 10, 10},
+		{2500, 10, 40, 10},
+		{15000, 5, 4, 6},
+		{100000000, 10001, 2, 20000},
+	} {
+		m := testManager(t)
+		p := testPolicy()
+		p.SpeedLimit, p.Multiplier, p.TrafficLimit = 125000000, tc.factor, tc.limit
+		authorize(t, m, p)
+		s := openSession(t, m, p)
+		if err := s.Charge(1, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Charge(1<<20, false); err == nil || s.ctx.Err() == nil {
+			t.Fatal("oversized charge bypassed quota")
+		}
+		row := flushUsage(t, m)[0]
+		if row.Uplink+row.Downlink != tc.raw || row.Billed != tc.billed {
+			t.Fatalf("factor %d: unexpected quota boundary %+v", tc.factor, row)
+		}
+	}
+}
+
 func TestExplicitResetFollowsController(t *testing.T) {
 	m := testManager(t)
 	p := testPolicy()
@@ -334,6 +360,10 @@ func TestBoundSourceBypassesBusyDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Finish()
+	waits := m.store.db.Stats().WaitCount
+	if _, err := m.Open(ctx, p.Tag, p.Email, "192.0.2.2", func() {}); err == nil || err.Error() != "source IP limit reached" || m.store.db.Stats().WaitCount != waits {
+		t.Fatal("unknown address queued for SQLite despite a full binding cache", err)
+	}
 }
 
 func TestTrafficSamplingDoesNotBlockAdmission(t *testing.T) {
@@ -394,15 +424,187 @@ func TestUnlimitedChargingSkipsRateBucket(t *testing.T) {
 	p.SpeedLimit = 1
 	authorize(t, m, p)
 	s := openSession(t, m, p)
-	if !s.account.speedLimited.Load() {
+	if s.account.limits.Load() == nil {
 		t.Fatal("speed cap not installed")
 	}
 	p.SpeedLimit = 0
 	authorize(t, m, p)
-	// An exhausted bucket would block forever if the unlimited path still consulted it.
-	s.account.bucket.SetBurst(0)
-	s.account.bucket.SetLimit(0)
+	if s.account.limits.Load() != nil {
+		t.Fatal("unlimited account still has a bucket")
+	}
 	if err := s.Charge(1024, true); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestShrinkAndReenableHistoricalBindings(t *testing.T) {
+	m := testManager(t)
+	p := testPolicy()
+	p.IPLimit = 3
+	authorize(t, m, p)
+	open := func(address string) *Session {
+		s, err := m.Open(t.Context(), p.Tag, p.Email, address, func() {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Finish)
+		return s
+	}
+	last := open("192.0.2.3")
+	middle := open("192.0.2.2")
+	first := open("::ffff:192.0.2.1")
+	p.IPLimit = 1
+	authorize(t, m, p)
+	if first.ctx.Err() != nil || last.ctx.Err() == nil || middle.ctx.Err() == nil {
+		t.Fatal("shrink did not keep exactly the first sorted IP")
+	}
+	if _, err := m.Open(t.Context(), p.Tag, p.Email, "192.0.2.2", func() {}); err == nil {
+		t.Fatal("inactive historical address admitted")
+	}
+	p.IPLimit = 0
+	authorize(t, m, p)
+	extra := open("192.0.2.4")
+	p.IPLimit = 1
+	authorize(t, m, p)
+	if first.ctx.Err() != nil || extra.ctx.Err() == nil {
+		t.Fatal("reenable did not restore historical selection")
+	}
+	q := SourceRequest{Action: "list", UserID: p.UserID, InboundID: p.InboundID}
+	result, err := m.SourceBindings(t.Context(), q)
+	if err != nil || result["count"] != 3 {
+		t.Fatal(result, err)
+	}
+	q.Action, q.Binding = "release", result["items"].([]map[string]string)[0]["binding"]
+	if _, err = m.SourceBindings(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	if first.ctx.Err() == nil {
+		t.Fatal("released session still active")
+	}
+	open("192.0.2.2")
+	if err = m.ApplyAuthorization(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	authorize(t, m, p)
+	if _, err = m.Open(t.Context(), p.Tag, p.Email, "192.0.2.3", func() {}); err == nil {
+		t.Fatal("cold cache admitted excess historical address")
+	}
+	open("192.0.2.2")
+	p.IPLimit = 2
+	authorize(t, m, p)
+	open("192.0.2.3")
+}
+
+func TestEnableIPLimitWithLiveSessionsAfterRestart(t *testing.T) {
+	m := testManager(t)
+	p := testPolicy()
+	if _, err := m.store.db.Exec("INSERT INTO source_ips(user_id,inbound_id,address) VALUES (?,?,?)", p.UserID, p.InboundID, "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
+	authorize(t, m, p)
+	first, err := m.Open(t.Context(), p.Tag, p.Email, "192.0.2.1", func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Finish()
+	second, err := m.Open(t.Context(), p.Tag, p.Email, "192.0.2.2", func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Finish()
+	p.IPLimit = 1
+	authorize(t, m, p)
+	if first.ctx.Err() != nil || second.ctx.Err() == nil {
+		t.Fatal("historical binding did not survive cold authorization")
+	}
+}
+
+func TestDirectionalSpeedChangesAndInboundIsolation(t *testing.T) {
+	if newSpeedLimits(1250).burst > 125 || newSpeedLimits(125000000).burst <= 65536 {
+		t.Fatal("burst not scaled to rate")
+	}
+	for _, speed := range []int64{0, 12500000} {
+		m := testManager(t)
+		p := testPolicy()
+		p.SpeedLimit, p.ConnectionLimit, p.TrafficLimit = 1, 1, 4
+		other := p
+		other.Tag, other.InboundID = "other", "3"
+		apply := func() {
+			if err := m.ApplyAuthorization([]Policy{p, other}, nil); err != nil {
+				t.Fatal(err)
+			}
+			m.SetLease(time.Now().Add(time.Hour))
+		}
+		apply()
+		s := openSession(t, m, p)
+		peer := openSession(t, m, other)
+		if _, err := m.Open(t.Context(), p.Tag, p.Email, "192.0.2.2", func() {}); err == nil {
+			t.Fatal("connection limit ignored")
+		}
+		if err := s.Charge(1, false); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- s.Charge(2, false) }()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for s.account.limits.Load().down.Tokens() >= 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if s.account.limits.Load().down.Tokens() >= 0 {
+			t.Fatal("download never waited")
+		}
+		if err := s.Charge(1, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := peer.Charge(1, false); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("independent direction or inbound starved")
+		}
+		p.SpeedLimit = speed
+		apply()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("speed update left a waiter on the old epoch")
+		}
+		if s.ctx.Err() == nil || peer.ctx.Err() != nil {
+			t.Fatal("quota not isolated")
+		}
+		rows := flushUsage(t, m)
+		if len(rows) != 2 || rows[0].Billed != 4 || rows[1].Billed != 1 {
+			t.Fatal(rows)
+		}
+	}
+}
+
+func TestSessionStopsAfterFuncBeforeNormalClose(t *testing.T) {
+	m := testManager(t)
+	p := testPolicy()
+	authorize(t, m, p)
+	s := openSession(t, m, p)
+	stop := s.stop
+	stopped := false
+	s.stop = func() bool { stopped = stop(); return stopped }
+	s.Finish()
+	if !stopped || s.ctx.Err() == nil {
+		t.Fatal("normal close did not unregister callback before cancellation")
+	}
+	parent, cancel := context.WithCancel(t.Context())
+	closed := make(chan struct{})
+	aborted, err := m.Open(parent, p.Tag, p.Email, "192.0.2.1", func() { close(closed) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not abort connection")
+	}
+	aborted.Finish()
 }

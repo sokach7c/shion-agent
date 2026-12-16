@@ -53,11 +53,9 @@ type Reading struct {
 	Error  string `json:"error_code,omitempty"`
 }
 
-// Point is the only metric wire shape. Local diagnostics never become labels.
 type Point struct {
 	Name         string            `json:"name"`
 	Tags         map[string]string `json:"tags"`
-	Labels       map[string]string `json:"labels,omitempty"`
 	At           string            `json:"sampled_at"`
 	Status       string            `json:"status"`
 	Value        *string           `json:"value,omitempty"`
